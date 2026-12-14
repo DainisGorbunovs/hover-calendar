@@ -1,0 +1,127 @@
+# Apple Weather map overlay: request format & the HHMAC auth path
+
+How iOS 15.6.1 (`19G82`) Weather.app loads its map overlays, what this repo
+reproduces, and what a shipped macOS client needs from the Weather team to
+fetch live tiles the same way.
+
+Primary sources (all in the GhidraRS project
+`/Users/dainis/ghidra/projects/iOS/iOS.grsproj`):
+
+- Notebook `ios-15-6-1-weather-maps-architecture` — the full dissection
+  (open with `grs://open?project=…&notebook=ios-15-6-1-weather-maps-architecture`).
+- `files/ios-network-weather2.har` — 799 captured exchanges.
+- `files/ios-network-maps.har` — 1,044 captured VMP4 vector-tile exchanges.
+- `files/iPhone11,8,iPhone12,1_15.6.1_19G82_Restore.ipsw` — the binaries.
+
+## 1. The wire format (reproduced in code)
+
+`Sources/MenuCalendar/WeatherMapEndpoint.swift` builds the exact requests
+Weather sends; `Tests/MenuCalendarTests/WeatherMapEndpointTests.swift` pins
+them against the capture.
+
+| Product | Query parameters | Time model |
+| --- | --- | --- |
+| `/v1/mapOverlay/temperature` | `x, y, z, scale=1, colorFormat=agr` | none — freshness from the HTTP `Date` header |
+| `/v1/mapOverlay/precipitationForecast` | `x, y, z, scale=1, startTime=<yyyy-MM-dd'T'HH:mm'Z'>, colorFormat=agr` | `startTime` snapped to the top of the UTC hour; response is gzip → POSIX `ustar` TAR of 16 × 256×256 8-bit PNGs (`frame0…frame15`, `frameInterval = 3600 s`, `startFrameOffset = 4`) |
+| `/v1/mapOverlay/airQuality` | `x, y, z, scale=1, country=<ISO-2>, colorFormat=agr` | per-hour; **16-bit** grayscale; `204 No Content` outside the 20 coverage polygons |
+| `/v1/mapOverlay/en-US/metadata` | none | GeoJSON coverage regions + per-overlay `baseZoom`, `frameCount`, `frameInterval`, CLUT stops |
+
+Headers on every request (verified against HAR entries #184, #336–#395):
+
+```
+User-Agent:      Weather_iOS_Version 15.6.1 (Build 19G82)
+GeoCountryCode:  <ISO-2>            ← resolved once from gspe1-ssl.ls.apple.com/pep/gcc
+Accept-Encoding: gzip, deflate, br
+Authorization:   HHMAC;signature=<base64>;key=apiKey;date=<ISO8601-UTC>
+```
+
+Tiles are standard Web Mercator slippy `(z, x, y)` at `scale=1` (256 px).
+The `z_vmp4 = z_overlay − 2` rule in the notebook only matters when drawing a
+VMP4 vector basemap underneath — the globe path here renders its own Natural
+Earth linework, so it is not needed.
+
+The zoom-level table (`maps.zoomLevels` from `PUT weather-edge.apple.com/v1/configs`)
+chooses products per zoom; `precipitationSwitchThreshold: 9.0` is where the
+hourly forecast product hands over to 10-minute radar. Captured defaults live
+in `WeatherMapRemoteConfig`.
+
+### Pixel encodings (`colorFormat=agr`)
+
+- **Temperature** — 8-bit linear over `[−40, 55] °C`: `T = −40 + (p/255)·95`.
+- **Precipitation forecast** — 8-bit logarithmic over `[0.01, 205] mm/h`,
+  `p = 0` transparent.
+- **Air quality** — 16-bit linear between the scale's `minValue`/`maxValue`,
+  `u16 = 0` transparent.
+
+`WeatherColorScale.swift` already carries the published stops; the existing
+`WeatherMapCache` decoder maps samples the same way for cached bodies.
+
+## 2. The auth path (documented, not shipped)
+
+`Authorization: HHMAC;signature=…;key=apiKey;date=…` is assembled by
+`-[WDSSignature header]` (`WDSSignature.header.getter`,
+`0x200bbbd00` in `WeatherDaemon.framework`, iOS 15.6.1 arm64e):
+
+- The header is string-concatenated from the literals `"HHMAC;signature="`,
+  `";key="`, `";date="` plus three runtime values (notebook cell 21).
+- `key=apiKey` is **not** a secret — in the capture it is the literal string
+  `apiKey`, a key-slot identifier telling Apple's edge gateway which
+  server-side verification key to check `signature=` against.
+- `signature=` is a Base64 HMAC computed by
+  `WDSAuthenticator.createSignature` (`0x200b4ebd0`) over canonical request
+  components (method, host, path/query, `date`) with per-device signing
+  material that `WeatherDaemon` provisions through Apple's private
+  enrollment. **The signing key is not present in the binaries or on the
+  wire**, so the signature cannot be reproduced from the IPSW alone.
+- `date=` bounds the replay window; `WeatherCore`'s
+  `shouldRetryInvalidAuthorizationErrors: true` retries on 401 after clock
+  skew, so a client must re-sign per request rather than reuse headers.
+
+The Maps side is separate: `GeoServices._GEOURLAuthenticationForComponents`
+(`0x186ec0a20`) attaches `Maps-Tile-X/Y/Z/Style` + `Maps-Auth-Token` headers
+for styles 1 and 20, and a query-string `accessKey`
+(`<expiry>_<nonce>_<sig>`) for style 68. Same story — daemon-held material.
+
+### What the app does today
+
+- **Default:** read-only from Apple Weather's on-device caches
+  (`WeatherMapCache`, `AppleWeatherStore`) — no network, no credentials.
+- **Live:** `WeatherMapFetcher` sends the documented URL and header shape
+  with an injectable `WeatherMapSigner`
+  (`Sources/MenuCalendar/WeatherMapEndpoint.swift`). The default signer is
+  `UnsignedWeatherMapSigner` (no `Authorization` header), and live fetching
+  only runs when `WEATHERMAP_LIVE=1` is in the environment. A real signer is
+  deliberately *not* wired up: see below.
+
+### Open items for the Weather team
+
+1. **Signing material.** Decide whether a first-party macOS client can be
+   provisioned with HHMAC signing material through the same channel
+   `WeatherDaemon` uses, or whether the edge gateway will accept a
+   Maps-style `Maps-Auth-Token` / access-key flow for `weather-map.apple.com`.
+   Until then the live path returns 401 and the app degrades to the cache.
+2. **Terms review.** These endpoints are not public API; serving our app's
+   traffic under `Weather_iOS_Version 15.6.1 (Build 19G82)` from a macOS
+   binary should be reviewed before any build leaves the building. The UA and
+   header set are easy to change in one place (`WeatherMapFetcher`) once a
+   supported client identity exists.
+3. **Rate/coverage parity.** Honor the remote-config `maps` block
+   (`maxRequestConcurrency: 20`, `implicationTimerMs: 100`, per-layer
+   `zoomLevels`) fetched from `weather-edge.apple.com/v1/configs` rather than
+   the captured constants in `WeatherMapRemoteConfig`, so server-side changes
+   propagate without an app update.
+4. **TAR timeline.** The precipitation live path currently fetches single-tile
+   bodies; to animate like iOS, unpack the 16-frame `ustar` TAR in memory and
+   drive a keyframe clock (`frameInterval`/`startFrameOffset` come from the
+   metadata endpoint). The cache path already distinguishes radar from
+   forecast; the live path should keep that distinction.
+
+## 3. Where things live
+
+| Concern | File |
+| --- | --- |
+| URL/query/header construction, signer protocol | `Sources/MenuCalendar/WeatherMapEndpoint.swift` |
+| Wire-format tests pinned to the HAR | `Tests/MenuCalendarTests/WeatherMapEndpointTests.swift` |
+| Reading Weather's on-device CFURLCache / weatherd stores | `Sources/MenuCalendar/WeatherMapCache.swift`, `AppleWeatherStore.swift` |
+| Colour ramps from cached overlay metadata | `Sources/MenuCalendar/WeatherColorScale.swift`, `tools/extract-weather-color-scales.py` |
+| Forecast selection (WeatherKit → live tiles → cache) | `Sources/MenuCalendar/GlobeForecast.swift` |

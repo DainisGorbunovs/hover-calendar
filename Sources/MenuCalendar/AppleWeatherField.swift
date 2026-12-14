@@ -141,6 +141,15 @@ struct WeatherRegion: Hashable, Sendable {
     var north: Double { latitude + latitudeSpan / 2 }
     var west: Double { longitude - longitudeSpan / 2 }
 
+    /// The slippy zoom whose tiles cover the footprint, matching what
+    /// `weather-edge.apple.com/v1/configs` picks per layer
+    /// (`maps.zoomLevels`).
+    var zoom: Int {
+        let span = max(longitudeSpan, latitudeSpan)
+        guard span > 0, span < 360 else { return 0 }
+        return min(15, max(0, Int((log2(360 / span)).rounded(.down))))
+    }
+
     func coordinate(row: Int, column: Int) -> (latitude: Double, longitude: Double) {
         let lat = north - Double(row) * latitudeSpan / Double(Self.side - 1)
         let lon = west + Double(column) * longitudeSpan / Double(Self.side - 1)

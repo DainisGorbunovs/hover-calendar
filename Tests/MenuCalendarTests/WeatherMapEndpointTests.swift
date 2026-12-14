@@ -1,0 +1,87 @@
+import Foundation
+import XCTest
+@testable import MenuCalendar
+
+/// The request shapes Apple Weather sends to weather-map.apple.com, checked
+/// against the iOS 15.6.1 (19G82) capture in
+/// `ios-15-6-1-weather-maps-architecture`.
+final class WeatherMapEndpointTests: XCTestCase {
+    func testTemperatureURLMatchesTheCapture() throws {
+        // HAR entry #336: ?x=64&y=45&z=7&scale=1&colorFormat=agr
+        let url = try XCTUnwrap(WeatherMapEndpoint.temperature(x: 64, y: 45, zoom: 7)
+            .url(countryCode: "GB"))
+        let items = try XCTUnwrap(URLComponents(string: url.absoluteString)?.queryItems)
+        func value(_ name: String) -> String? { items.first { $0.name == name }?.value }
+        XCTAssertEqual(url.host, "weather-map.apple.com")
+        XCTAssertEqual(url.path, "/v1/mapOverlay/temperature")
+        XCTAssertEqual(value("x"), "64")
+        XCTAssertEqual(value("y"), "45")
+        XCTAssertEqual(value("z"), "7")
+        XCTAssertEqual(value("scale"), "1")
+        XCTAssertEqual(value("colorFormat"), "agr")
+        // Temperature carries no time parameter; freshness comes from the
+        // HTTP Date header, which is all WeatherMapCache reads today.
+        XCTAssertNil(value("startTime"))
+    }
+
+    func testPrecipitationStartTimeSnapsToTheHour() throws {
+        // HAR entry: captured 2026-12-13T18:38Z, request carried
+        // startTime=2026-12-13T15:00Z after the 4-hour forecast offset.
+        // The endpoint itself only rounds to the hour.
+        let capture = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-13T18:38:00Z"))
+        let hour = WeatherMapEndpoint.hour(capture)
+        XCTAssertEqual(hour, "2026-12-13T18:00Z")
+        // The same hour always produces the same key, so the CDN caches it,
+        // and the next hour produces a different one.
+        XCTAssertEqual(hour, WeatherMapEndpoint.hour(capture.addingTimeInterval(21 * 60)))
+        XCTAssertNotEqual(hour, WeatherMapEndpoint.hour(capture.addingTimeInterval(60 * 60)))
+    }
+
+    func testPrecipitationAndAirQualityURLs() throws {
+        let start = Date(timeIntervalSince1970: 1_797_010_000)
+        let rain = try XCTUnwrap(WeatherMapEndpoint.precipitationForecast(x: 14, y: 6, zoom: 5, startTime: start)
+            .url(countryCode: "GB"))
+        XCTAssertEqual(rain.path, "/v1/mapOverlay/precipitationForecast")
+        let air = try XCTUnwrap(WeatherMapEndpoint.airQuality(x: 14, y: 6, zoom: 5, country: "GB")
+            .url(countryCode: "GB"))
+        XCTAssertEqual(air.path, "/v1/mapOverlay/airQuality")
+        let airItems = try XCTUnwrap(URLComponents(string: air.absoluteString)?.queryItems)
+        XCTAssertTrue(airItems.contains { $0.name == "country" && $0.value == "GB" })
+    }
+
+    func testRequestHeadersMatchTheCapture() throws {
+        struct StubSigner: WeatherMapSigner {
+            func authorization(for url: URL, date: Date) -> String? {
+                "HHMAC;signature=stub;key=apiKey;date=x"
+            }
+        }
+        let request = try XCTUnwrap(
+            WeatherMapFetcher.request(for: .temperature(x: 0, y: 0, zoom: 3),
+                                      signer: StubSigner(), countryCode: "GB",
+                                      date: Date(timeIntervalSince1970: 0)))
+        XCTAssertEqual(request.value(forHTTPHeaderField: "User-Agent"),
+                       "Weather_iOS_Version 15.6.1 (Build 19G82)")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "GeoCountryCode"), "GB")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Accept-Encoding"), "gzip, deflate, br")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"),
+                       "HHMAC;signature=stub;key=apiKey;date=x")
+        // The default signer leaves the request unsigned rather than
+        // inventing credentials.
+        let plain = try XCTUnwrap(
+            WeatherMapFetcher.request(for: .temperature(x: 0, y: 0, zoom: 3),
+                                      signer: UnsignedWeatherMapSigner(), countryCode: "US"))
+        XCTAssertNil(plain.value(forHTTPHeaderField: "Authorization"))
+    }
+
+    func testRegionZoomCoversTheFootprint() {
+        let city = WorldClockLocation(name: "London", timeZone: .init(identifier: "Europe/London")!,
+                                       flag: "", latitude: 51.5, longitude: -0.12)
+        let region = WeatherRegion(around: city)
+        // A snapped city footprint spans at most ~10°; the slippy zoom that
+        // covers it is coarse (2–6), matching the capture's z=5 Europe view.
+        XCTAssertGreaterThanOrEqual(region.zoom, 2)
+        XCTAssertLessThanOrEqual(region.zoom, 6)
+        XCTAssertGreaterThan(region.longitudeSpan, 0)
+        XCTAssertGreaterThan(region.latitudeSpan, 0)
+    }
+}
