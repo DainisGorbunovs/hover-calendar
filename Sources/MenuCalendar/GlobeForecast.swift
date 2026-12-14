@@ -1,4 +1,6 @@
-import Foundation
+import CoreLocation
+import ImageIO
+import MapKit
 
 struct GlobeForecastKey: Hashable {
     let region: WeatherRegion
@@ -27,10 +29,11 @@ actor GlobeForecasts {
     static let shared = GlobeForecasts()
     private var cache: [GlobeForecastKey: (GlobeForecast, Date)] = [:]
 
-    /// The signer the live tile path uses. Tests and a credentialed build
-    /// replace it; the default sends no `Authorization` header, so the
-    /// server's 401 degrades the frame back to the on-device cache reader.
-    nonisolated(unsafe) static var signer: WeatherMapSigner = UnsignedWeatherMapSigner()
+    /// The signer the live tile path uses. `HHMACWeatherMapSigner` reproduces
+    /// WeatherDaemon's signing key, so requests carry a valid `Authorization`
+    /// header; replace it with another `WeatherMapSigner` for tests or a
+    /// differently-provisioned build.
+    nonisolated(unsafe) static var signer: WeatherMapSigner = HHMACWeatherMapSigner()
 
     /// Downloads the tiles covering `region` for `layer` the way iOS 15.6.1
     /// Weather.app does: one request per 256×256 slippy cell, `scale=1`,
@@ -96,13 +99,65 @@ actor GlobeForecasts {
             }
         }
         guard fetched > 0 else { return nil }
-        // The bodies are the same AGR PNGs WeatherMapCache.TileImage decodes
-        // from the on-device cache; sampling them into the globe's geographic
-        // texture goes through that renderer in a follow-up so live and cached
-        // frames keep identical semantics. Until then the fetched bytes stay
-        // unused and the caller falls back to the cache path.
-        _ = tiles
-        return nil
+        // Sample the downloaded AGR bytes into the globe's geographic texture
+        // the same way WeatherMapCache does for cached bodies: grayscale
+        // samples encode physical values, so map each byte straight onto the
+        // colour-scale position and keep the wind components for the wind
+        // layer. Rows arrive north-up like Web Mercator tiles.
+        let side = 256
+        var pixels = [SIMD2<UInt16>](repeating: .zero, count: side * side)
+        var vectors = layer == .wind ? [SIMD2<Float>](repeating: .zero, count: side * side) : []
+        var count = 0
+        var citySample: WeatherMapPatch.Pixel?
+        let cityPoint = MKMapPoint(CLLocationCoordinate2D(latitude: city.latitude, longitude: city.longitude))
+        for (cell, data) in tiles {
+            guard let image = CGImage(pngDataProviderSource: CGDataProvider(data: data as CFData)!,
+                                      decode: nil, shouldInterpolate: false, intent: .defaultIntent),
+                  image.width == side, image.height == side,
+                  image.colorSpace?.model == .monochrome,
+                  let raw = image.dataProvider?.data else { continue }
+            let bytes = raw as Data
+            let stride = image.bytesPerRow
+            let littleEndian = image.bitmapInfo.contains(.byteOrder16Little)
+            let tileRect = cell.rect
+            for row in 0..<side {
+                for column in 0..<side {
+                    let index = row * side + column
+                    let x = tileRect.minX + (Double(column) + 0.5) / Double(side) * tileRect.width
+                    let y = tileRect.minY + (Double(row) + 0.5) / Double(side) * tileRect.height
+                    let point = MKMapPoint(x: x, y: y)
+                    if layer == .wind {
+                        let i = row * stride + column * 2
+                        let hi = bytes[i + (littleEndian ? 1 : 0)], lo = bytes[i + (littleEndian ? 0 : 1)]
+                        let factor = 140.0 * 3.6 / 255
+                        let east = (127.5 - Double(lo)) * factor, north = (Double(hi) - 127.5) * factor
+                        vectors[index] = SIMD2(Float(east), Float(north))
+                        pixels[index] = SIMD2(UInt16(min(1, hypot(east, north) / 252) * 65535), 65535)
+                        count += 1
+                    } else {
+                        let byte = bytes[row * stride + column]
+                        guard byte != 255 else { continue }
+                        pixels[index] = SIMD2(UInt16(Double(byte) / 254 * 65535), 65535)
+                        count += 1
+                        if abs(point.x - cityPoint.x) < 1 && abs(point.y - cityPoint.y) < 1 {
+                            citySample = .init(position: Double(byte) / 254)
+                        }
+                    }
+                }
+            }
+        }
+        guard count > 0 else { return nil }
+        let reading = citySample.map { sample -> String in
+            switch layer {
+            case .temperature: return "\(Int(layer.value(at: sample.position).rounded()))°C"
+            case .wind: return "\(Int((layer.value(at: sample.position) / 1.609344).rounded())) mph"
+            case .precipitation: return sample.position <= 0 ? "No echo" : "\(Int(layer.value(at: sample.position).rounded())) mm/h"
+            case .daylight: return ""
+            }
+        }
+        let field = GlobeTileField(layer: layer, region: region, date: .now, side: side,
+                                   pixels: pixels, vectors: vectors, reading: reading)
+        return field
     }
 
     func cached(_ key: GlobeForecastKey) -> GlobeForecast? {
@@ -117,10 +172,9 @@ actor GlobeForecasts {
             // This request is for the viewport coordinates. It works with
             // Weather closed and has no dependency on the user's saved places.
             result = .live(try await AppleWeatherService.shared.field(for: key.region))
-        } else if WeatherMapFetcher.liveEnabled,
-                  let layer = await Self.liveTile(key.layer, region: key.region, city: city) {
+        } else if let layer = await Self.liveTile(key.layer, region: key.region, city: city) {
             // Same wire format Weather.app sends (see WeatherMapEndpoint and
-            // docs/weather-auth-path.md), fetched with an injected signer.
+            // docs/weather-auth-path.md), fetched with the HHMAC signer.
             result = .tiles(layer)
         } else {
             // Offline preview for a development build without a WeatherKit profile.

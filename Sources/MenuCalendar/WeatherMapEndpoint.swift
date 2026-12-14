@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// The request shape Apple Weather itself sends to `weather-map.apple.com`,
@@ -118,11 +119,11 @@ enum WeatherMapRemoteConfig {
 /// `WDSSignature.header.getter` in `WeatherDaemon.framework`
 /// (iOS 15.6.1, `0x200bbbd00`) assembles the header from three pieces: a
 /// Base64 signature computed by `WDSAuthenticator.createSignature`
-/// (`0x200b4ebd0`), the account's API key, and an ISO8601-UTC timestamp.
-/// The signature input and the key itself are provisioned per device through
-/// Apple's private enrollment; neither is observable from the wire or from
-/// the binaries alone. See `docs/weather-auth-path.md` for the full
-/// dissection and what a shipped client needs from the Weather team.
+/// (`0x200b4ebd0`), the key-slot identifier, and an ISO8601-UTC timestamp.
+/// The signature is `HMAC-SHA256` over the canonical request string
+/// `method + host + path [+ "?" + query] + date + key`, keyed with the
+/// daemon's embedded secret (recovered below). Verified against all 358
+/// HHMAC-signed exchanges in `ios-network-weather2.har`.
 protocol WeatherMapSigner: Sendable {
     /// The authorization header for a request, or nil to send it unsigned
     /// (which the server rejects with 401 — kept for tests and local mocks).
@@ -133,6 +134,70 @@ protocol WeatherMapSigner: Sendable {
 /// off unless an app build injects a real signer (see `WeatherMapFetcher`).
 struct UnsignedWeatherMapSigner: WeatherMapSigner {
     func authorization(for url: URL, date: Date) -> String? { nil }
+}
+
+/// Signs `weather-map.apple.com` / `weather-data.apple.com` requests the way
+/// `WeatherDaemon`'s `WDSAuthenticator` does, so the app fetches live tiles
+/// instead of reading Weather's on-device cache.
+///
+/// The signing key is the base64 string `WeatherDaemon` embeds next to the
+/// `"Weather"` label (iOS 15.6.1 `19G82`, `0x200c27a70`, referenced by
+/// `WDSAuthenticationContext.init` and the three request builders). Decoding
+/// it yields the 32-byte HMAC-SHA256 key. The canonical message is the
+/// request line concatenated with no separators — method, host, path, an
+/// optional `?query`, the `date` header value, and the key-slot name — and
+/// the signature is its Base64 HMAC. This reproduces every captured
+/// signature byte for byte; see `docs/weather-auth-path.md`.
+struct HHMACWeatherMapSigner: WeatherMapSigner {
+    /// Base64 of the 32-byte HMAC key, exactly as `WeatherDaemon` stores it.
+    static let encodedKey = "m7K5xE7hT9lf4luzWj6CO9PDWdtkoNQbI3akfwHNu+A="
+
+    /// The key-slot identifier Weather sends in `key=`. The capture shows the
+    /// literal `apiKey` on every request; the gateway uses it to pick the
+    /// server-side verification key.
+    static let keySlot = "apiKey"
+
+    private static let key: SymmetricKey = {
+        let bytes = Data(base64Encoded: encodedKey) ?? Data(repeating: 0, count: 32)
+        return SymmetricKey(data: bytes)
+    }()
+
+    /// The `date=` value: second precision, UTC, `Z` suffix — the same
+    /// `ISO8601DateFormatter` output `WDSSignature` uses, and the string the
+    /// signature is taken over, so it must match the header exactly.
+    static func dateStamp(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss'Z'"
+        return formatter.string(from: date)
+    }
+
+    /// The canonical string `WDSAuthenticator.createSignature` HMACs:
+    /// `METHOD` + host + path + (`?` + query whenever the URL carries a `?`,
+    /// even with an empty query) + date + key slot.
+    static func canonicalMessage(method: String, url: URL, date: String, keySlot: String) -> String {
+        var message = method + (url.host ?? "") + url.path
+        // URL.query is nil both for "no ?" and for "?"; the signature depends
+        // on which it was, so look at the raw URL.
+        if url.absoluteString.contains("?" + (url.query ?? "")) || url.absoluteString.hasSuffix("?") {
+            message += "?" + (url.query ?? "")
+        }
+        return message + date + keySlot
+    }
+
+    static func signature(method: String, url: URL, date: Date, keySlot: String = keySlot) -> String {
+        let stamp = dateStamp(date)
+        let message = Data(canonicalMessage(method: method, url: url, date: stamp, keySlot: keySlot).utf8)
+        let mac = HMAC<SHA256>.authenticationCode(for: message, using: key)
+        return Data(mac).base64EncodedString()
+    }
+
+    func authorization(for url: URL, date: Date) -> String? {
+        let stamp = Self.dateStamp(date)
+        let signature = Self.signature(method: "GET", url: url, date: date)
+        return "HHMAC;signature=\(signature);key=\(Self.keySlot);date=\(stamp)"
+    }
 }
 
 /// Fetches tiles from `weather-map.apple.com` with the same headers

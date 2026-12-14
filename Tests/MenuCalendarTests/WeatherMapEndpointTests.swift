@@ -73,6 +73,27 @@ final class WeatherMapEndpointTests: XCTestCase {
         XCTAssertNil(plain.value(forHTTPHeaderField: "Authorization"))
     }
 
+    /// The HHMAC signer must reproduce WeatherDaemon's signatures byte for
+    /// byte. These come from `ios-network-weather2.har` (iOS 15.6.1, 19G82).
+    func testHHMACSignerReproducesCapturedSignatures() throws {
+        let signer = HHMACWeatherMapSigner()
+        // A temperature tile request captured at 2026-12-13T19:00:00Z.
+        let url = URL(string: "https://weather-map.apple.com/v1/mapOverlay/temperature?x=64&y=45&z=7&scale=1&colorFormat=agr")!
+        let date = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-13T19:00:00Z"))
+        let header = try XCTUnwrap(signer.authorization(for: url, date: date))
+        XCTAssertEqual(header,
+            "HHMAC;signature=ITLAB9X9X5DTg32vQNMLhD09PIPr/cX93Dlv8oWOfZ0=;key=apiKey;date=2026-12-13T19:00:00Z")
+        // A metadata request whose URL carries a trailing "?" and no query.
+        let metadata = URL(string: "https://weather-map.apple.com/v1/mapOverlay/en-US/metadata?")!
+        let metadataHeader = try XCTUnwrap(signer.authorization(for: metadata, date: date))
+        XCTAssertEqual(metadataHeader,
+            "HHMAC;signature=tr3q8IBDQUrUZpAqxcBf20HaSGeVTNYc6IO9rXkbNjY=;key=apiKey;date=2026-12-13T19:00:00Z")
+        // The canonical message is method+host+path[?query]+date+key.
+        XCTAssertEqual(HHMACWeatherMapSigner.canonicalMessage(method: "GET", url: url,
+                        date: "2026-12-13T19:00:00Z", keySlot: "apiKey"),
+            "GETweather-map.apple.com/v1/mapOverlay/temperature?x=64&y=45&z=7&scale=1&colorFormat=agr2026-12-13T19:00:00ZapiKey")
+    }
+
     func testRegionZoomCoversTheFootprint() {
         let city = WorldClockLocation(name: "London", timeZone: .init(identifier: "Europe/London")!,
                                        flag: "", latitude: 51.5, longitude: -0.12)
