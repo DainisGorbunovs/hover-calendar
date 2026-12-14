@@ -2,14 +2,19 @@ import SwiftUI
 
 struct GlobeLayerReading: View {
     let layer: GlobeLayer
+    var precipitationMode: PrecipitationMode = .oneHour
     let forecast: GlobeForecast?
     let city: WorldClockLocation
     let date: Date
     let citySample: WeatherSample?
 
+    private var heading: String {
+        layer == .precipitation ? "\(layer.title) · \(precipitationMode.shortTitle)" : layer.title
+    }
+
     var body: some View {
         VStack(alignment: .trailing, spacing: 2) {
-            Text(layer.title).font(.system(size: 9, weight: .semibold))
+            Text(heading).font(.system(size: 9, weight: .semibold))
             switch forecast {
             case .live(let field):
                 if let reading = citySample ?? field.sample(at: city, instant: date) {

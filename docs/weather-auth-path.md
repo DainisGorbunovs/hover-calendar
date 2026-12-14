@@ -12,6 +12,8 @@ Primary sources (all in the GhidraRS project
 - `files/ios-network-weather2.har` — 799 captured exchanges.
 - `files/ios-network-maps.har` — 1,044 captured VMP4 vector-tile exchanges.
 - `files/iPhone11,8,iPhone12,1_15.6.1_19G82_Restore.ipsw` — the binaries.
+- `files/iPhone12,1_27.2.1_24B156_Restore.ipsw` — iOS 27.2.1 binaries
+  (dissected in §2a).
 
 ## 1. The wire format (reproduced in code)
 
@@ -89,6 +91,51 @@ The Maps side is separate: `GeoServices._GEOURLAuthenticationForComponents`
 (`0x186ec0a20`) attaches `Maps-Tile-X/Y/Z/Style` + `Maps-Auth-Token` headers
 for styles 1 and 20, and a query-string `accessKey`
 (`<expiry>_<nonce>_<sig>`) for style 68. Same story — daemon-held material.
+
+## 2a. iOS 27.2.1: same scheme, refactored (verified Dec 2026)
+
+The `iPhone12,1_27.2.1_24B156_Restore.ipsw` was dissected to check whether
+the cracked auth survives the 27.x rewrite. It does — **for the map-overlay
+(tiles) path the wire format is unchanged**, so `HHMACWeatherMapSigner` in
+`WeatherMapEndpoint.swift` needs no variant for iOS 27:
+
+| Piece | 15.6.1 | 27.2.1 |
+| --- | --- | --- |
+| Signing key | `m7K5xE7hT9lf4luzWj6CO9PDWdtkoNQbI3akfwHNu+A=` @ `0x200c27a70` | same string @ `0x1cbb88ba0` |
+| Key-slot literal | `apiKey` | `apiKey` |
+| Header assembly | `"HHMAC;signature=" + sig + ";key=" + key + ";date=" + date` (`WDSSignature.header.getter` @ `0x200bbbd00`) | identical three literals, same order (`WDSSignature.header.getter` @ `0x1cba88144`) |
+| Context | `WDSAuthenticationContext.init(date:url:httpMethod:apiKey:)` fields at +0x14/+0x18/+0x1c/+0x20 | same four fields, same offsets (`WDSAuthenticationContext.init` @ `0x1cb9aaa18`) |
+| Date rounding | `signatureRoundingInterval` (default 60 s buckets), `stringFromDate` | same |
+| `j9Th5smJpdztHwc+i39zIg` | 16-byte key, signed nothing in the capture | still present (@ `0x1cbb8890b`), still not the request key |
+
+Structural changes in 27 that do **not** affect the tile path:
+
+- The signer was extracted from `WDSAuthenticator` into a dedicated
+  `WDSHMACSigner` class (`WDSHMACSigner.createSignature` @ `0x1cba91580`);
+  `WDSAuthenticator.createSignature` (@ `0x1cbaaf138`) is now a thin wrapper.
+  Same HMAC-SHA256-over-`method+host+path[+?+query]+date+apiKey` message.
+- **New JWT path alongside HHMAC:** `WDSJWTMescalSigner`,
+  `WDSJWTAuthenticatorService`, an `X-Apple-ActionSignature` header string,
+  and `isJWTEnabled` threaded through
+  `makeAuthenticator(for:version:isJWTEnabled:)`. This serves the WDS data
+  API (forecast endpoint), not `weather-map.apple.com`; mirroring it would
+  mean replicating Apple Media Services / Mescal device signing, which the
+  tile path does not use.
+- New `baselineStartDate` config string — unrelated to signing.
+
+Consequence: the 401/ACL behaviour on `weather-map.apple.com` is not a
+signature-scheme difference — an iOS 27 device presents the same
+`HHMAC;signature=…;key=apiKey;date=…` header. The gateway filtering
+documented in §2 (tile allow-list, precipitation `startTime` pinning) applies
+equally to both OS versions.
+
+Note on locating the 27 binaries: the rootfs DMG (`141-08279-223.dmg.aea`)
+is AEA/WKMS-encrypted; the `WeatherDaemon.framework/WeatherDaemon` **dylib**
+(the one holding the key) is not in the rootfs — system dylibs live in the
+dyld shared cache inside the second DMG
+(`141-10128-235.dmg.aea` →
+`System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e`). The
+extracted cache is browsable via the `aea-mounts/…/*.grsaea` archive paths.
 
 ### What the app does today
 

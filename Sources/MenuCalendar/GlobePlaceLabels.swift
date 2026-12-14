@@ -4,6 +4,7 @@ struct GlobePlaceLabels: View {
     let camera: GlobeCamera
     let pins: [(String, CGPoint)]
     let selectedName: String?
+    var topLeadingWidth: CGFloat = 80
 
     private struct Place: Decodable { let name: String; let lat: Double; let lon: Double }
     private static let places: [Place] = {
@@ -16,7 +17,7 @@ struct GlobePlaceLabels: View {
     var body: some View {
         Canvas { context, size in
             let bounds = CGRect(origin: .zero, size: size).insetBy(dx: 4, dy: 3)
-            var occupied = [CGRect(x: 0, y: 0, width: 80, height: 28),
+            var occupied = [CGRect(x: 0, y: 0, width: topLeadingWidth, height: 28),
                             CGRect(x: size.width - 31, y: 0, width: 31, height: 28),
                             CGRect(x: 0, y: size.height - 45, width: 154, height: 45),
                             CGRect(x: size.width - 105, y: size.height - 48, width: 105, height: 48)]

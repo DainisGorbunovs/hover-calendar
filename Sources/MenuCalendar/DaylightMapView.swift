@@ -30,6 +30,7 @@ struct DaylightMapView: View {
     @State private var preparing = true
     @State private var followsHome = true
     @AppStorage("GlobeLayer") private var layer = GlobeLayer.daylight
+    @AppStorage("PrecipitationMode") private var precipitationMode = PrecipitationMode.oneHour
     @State private var regionalMap = false
     @State private var mapFocus = 0
     @State private var forecast: GlobeForecast?
@@ -106,9 +107,11 @@ struct DaylightMapView: View {
             // — the heatmap stays pinned to the geography while orbiting.
             let settled = layer == .daylight || regionalMap ? nil : city.map {
                 GlobeForecastKey(region: WeatherRegion(camera: fetchCamera ?? camera), layer: layer, city: $0.id,
-                                 latitude: $0.latitude, longitude: $0.longitude)
+                                 latitude: $0.latitude, longitude: $0.longitude,
+                                 precipitationMode: layer == .precipitation ? precipitationMode : .oneHour)
             }
-            let visible = settled != nil && forecastKey?.city == city?.id && forecastKey?.layer == layer ? forecast : nil
+            let visible = settled != nil && forecastKey?.city == city?.id && forecastKey?.layer == layer
+                && forecastKey?.precipitationMode == settled?.precipitationMode ? forecast : nil
             scene(active: city, at: context.date, sun: sun, forecast: visible)
                 .overlay(alignment: .bottomLeading) {
                     if let city, !regionalMap {
@@ -121,7 +124,8 @@ struct DaylightMapView: View {
                 }
                 .overlay(alignment: .bottomTrailing) {
                     if !regionalMap, layer != .daylight, let city {
-                        GlobeLayerReading(layer: layer, forecast: visible, city: city, date: context.date,
+                        GlobeLayerReading(layer: layer, precipitationMode: precipitationMode,
+                                          forecast: visible, city: city, date: context.date,
                                           citySample: citySample?.0 == city ? citySample?.1 : nil)
                             .padding(5)
                     }
@@ -171,7 +175,7 @@ struct DaylightMapView: View {
         // of jumping with every pointer move.
         .task(id: cameraGeneration) {
             guard layer != .daylight, !regionalMap, pinchStart == nil, dragStart == nil else { return }
-            try? await Task.sleep(nanoseconds: 300_000_000)
+            try? await Task.sleep(nanoseconds: 140_000_000)
             guard !Task.isCancelled, pinchStart == nil, dragStart == nil else { return }
             fetchCamera = camera
         }
@@ -246,6 +250,9 @@ struct DaylightMapView: View {
                         selectLayer(layer == choice ? .daylight : choice)
                     }
                 }
+                if layer == .precipitation, !regionalMap {
+                    precipitationModeToggle
+                }
             }
             .padding(5)
         }
@@ -286,6 +293,32 @@ struct DaylightMapView: View {
         .accessibilityLabel(label)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .help(label)
+    }
+
+    private var precipitationModeToggle: some View {
+        HStack(spacing: 1) {
+            ForEach(PrecipitationMode.allCases) { mode in
+                let selected = precipitationMode == mode
+                Button {
+                    precipitationMode = mode
+                    fetchCamera = camera
+                    feedback(.alignment)
+                } label: {
+                    Text(mode.shortTitle)
+                        .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(Color.white.opacity(selected ? 0.96 : 0.65))
+                        .frame(width: 24, height: 17)
+                        .background(selected ? palette.accent : Color.clear, in: RoundedRectangle(cornerRadius: 4))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(mode.title)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .help(mode.title)
+            }
+        }
+        .padding(1)
+        .background(Color(white: 0.16).opacity(0.88), in: RoundedRectangle(cornerRadius: 5))
     }
 
     private var orbitGesture: some Gesture {
@@ -524,7 +557,8 @@ private struct GlobeScene: View {
 
                 if layer != .daylight {
                     GlobePlaceLabels(camera: camera, pins: pins.map { ($0.location.name, $0.point) },
-                                     selectedName: pins.first { $0.id == selectedID }?.location.name)
+                                     selectedName: pins.first { $0.id == selectedID }?.location.name,
+                                     topLeadingWidth: layer == .precipitation ? 136 : 80)
                         .allowsHitTesting(false)
                 }
 

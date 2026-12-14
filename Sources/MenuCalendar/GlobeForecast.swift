@@ -8,6 +8,7 @@ struct GlobeForecastKey: Hashable {
     let city: String
     let latitude: Double
     let longitude: Double
+    var precipitationMode: PrecipitationMode = .oneHour
 }
 
 enum GlobeForecast: Sendable {
@@ -28,6 +29,36 @@ enum GlobeForecast: Sendable {
 actor GlobeForecasts {
     static let shared = GlobeForecasts()
     private var cache: [GlobeForecastKey: (GlobeForecast, Date)] = [:]
+
+    private enum ProductKey: Hashable {
+        case temperature, wind, precipitationRadar, precipitationForecast
+
+        init?(layer: GlobeLayer, mode: PrecipitationMode) {
+            switch layer {
+            case .daylight: return nil
+            case .temperature: self = .temperature
+            case .wind: self = .wind
+            case .precipitation: self = mode == .oneHour ? .precipitationRadar : .precipitationForecast
+            }
+        }
+    }
+
+    private struct TileCacheKey: Hashable {
+        let product: ProductKey
+        let cell: WeatherTileID
+        let stamp: String?
+    }
+    private struct BackdropEntry {
+        let backdrop: GlobeTileField.Backdrop
+        let tiles: [WeatherTileID: Data]
+        let stamp: String?
+        let fetched: Date
+    }
+    private static let tileCacheLifetime: TimeInterval = 10 * 60
+    private static let tileCacheLimit = 384
+    private static let backdropZoom = 1
+    private var tileCache: [TileCacheKey: (data: Data, fetched: Date)] = [:]
+    private var backdropCache: [ProductKey: BackdropEntry] = [:]
 
     /// The signer the live tile path uses. `HHMACWeatherMapSigner` reproduces
     /// WeatherDaemon's signing key, so requests carry a valid `Authorization`
@@ -93,14 +124,35 @@ actor GlobeForecasts {
         return nil
     }
 
+    /// Chooses the sharpest slippy zoom for `region` within a tile budget so
+    /// zoomed-in 1h Doppler radar reaches z=6…7 detail while staying fast.
+    static func liveTileZoom(for region: WeatherRegion, layer: GlobeLayer, radar: Bool) -> Int {
+        if layer == .precipitation, !radar {
+            // 12h precipitationForecast responses are 16-frame TARs (~350 KB each).
+            return min(6, region.zoom + 1)
+        }
+        let maxZoom = radar ? 7 : 6
+        let budget = radar ? 26 : 16
+        var best = 1
+        for candidate in 1...maxZoom {
+            if liveTileCells(for: region, zoom: candidate).count <= budget {
+                best = candidate
+            } else {
+                break
+            }
+        }
+        return best
+    }
+
     private struct DecodedTile {
         let layer: GlobeLayer
+        let radar: Bool
         let width: Int
         let stride: Int
         let bytes: Data
         let littleEndian: Bool
 
-        init?(data: Data, layer: GlobeLayer) {
+        init?(data: Data, layer: GlobeLayer, radar: Bool = false) {
             guard let png = GlobeForecasts.extractTilePNG(from: data),
                   let provider = CGDataProvider(data: png as CFData),
                   let image = CGImage(pngDataProviderSource: provider, decode: nil,
@@ -114,6 +166,7 @@ actor GlobeForecasts {
             let stride = image.bytesPerRow
             guard bytes.count >= stride * image.width else { return nil }
             self.layer = layer
+            self.radar = radar
             self.width = image.width
             self.stride = stride
             self.bytes = bytes
@@ -160,11 +213,13 @@ actor GlobeForecasts {
                 let byte = bytes[y * stride + x]
                 guard byte != 255 else { continue }
                 let value: Double
-                if layer == .precipitation {
-                    // Apple's precipitationForecast AGR bytes encode mm/h
+                if layer == .precipitation, !radar {
+                    // Apple's 12h precipitationForecast AGR bytes encode mm/h
                     // logarithmically across [0.01, 205] with 0 = dry.
                     value = byte == 0 ? 0.0 : 0.01 * pow(205.0 / 0.01, Double(byte) / 254.0)
                 } else {
+                    // Temperature (-40…55 °C) and 1h Doppler radar (5…55 dBZ)
+                    // both store linear 0…254 samples with 255 = missing.
                     value = Double(byte) / 254.0
                 }
                 weighted += value * w
@@ -172,72 +227,103 @@ actor GlobeForecasts {
             }
             guard totalWeight > 0 else { return nil }
             let average = weighted / totalWeight
-            let position = layer == .precipitation ? GlobeLayer.precipitation.encode(average) : average
+            let position = (layer == .precipitation && !radar)
+                ? GlobeLayer.precipitation.encode(average)
+                : average
             return .init(position: position)
         }
     }
 
     /// Resamples downloaded Web Mercator tiles into the globe's equirectangular
     /// geographic texture (`region.north`…`south`, `region.west`…`east`) so the
-    /// Metal shader projects temperatures and wind onto the exact coastlines,
-    /// and reads the pin's physical value directly from the Mercator tile.
+    /// Metal shader projects readings onto the exact coastlines, and reads the
+    /// pin's physical value directly from the Mercator tile.
+    ///
+    /// When `backdropTiles` (at `backdropZoom`) are supplied, out-of-viewport
+    /// city pins (and uncovered non-radar pixels) fall back to the coarse
+    /// global tiles rather than leaving holes or dropping the city's reading.
     static func assembleLiveField(layer: GlobeLayer, region: WeatherRegion,
                                   city: WorldClockLocation, zoom: Int,
                                   tiles: [WeatherTileID: Data],
+                                  radar: Bool = false,
+                                  backdropTiles: [WeatherTileID: Data]? = nil,
+                                  backdropZoom: Int = 1,
+                                  backdrop: GlobeTileField.Backdrop? = nil,
                                   date: Date = .now) -> GlobeTileField? {
         guard layer != .daylight else { return nil }
-        var decoded = [WeatherTileID: DecodedTile]()
-        decoded.reserveCapacity(tiles.count)
-        for (cell, data) in tiles where cell.zoom == zoom {
-            if let image = DecodedTile(data: data, layer: layer) {
-                decoded[cell] = image
+        func decodeMap(_ raw: [WeatherTileID: Data], expectedZoom: Int) -> [WeatherTileID: DecodedTile] {
+            var map = [WeatherTileID: DecodedTile]()
+            map.reserveCapacity(raw.count)
+            for (cell, data) in raw where cell.zoom == expectedZoom {
+                if let image = DecodedTile(data: data, layer: layer, radar: radar) {
+                    map[cell] = image
+                }
             }
+            return map
         }
-        guard !decoded.isEmpty else { return nil }
+        let decoded = decodeMap(tiles, expectedZoom: zoom)
+        let fallbackDecoded = backdropTiles.map { decodeMap($0, expectedZoom: backdropZoom) } ?? [:]
+        guard !decoded.isEmpty || !fallbackDecoded.isEmpty || (radar && backdrop != nil) else { return nil }
 
-        let tileCount = 1 << zoom
         let world = MKMapRect.world.width
-        let tileSize = world / Double(tileCount)
+        let tileSize = world / Double(1 << zoom)
+        let fallbackTileSize = world / Double(1 << backdropZoom)
         let minX = (region.west + 180) / 360 * world
         let spanX = region.longitudeSpan / 360 * world
         let maxSampleX = region.longitudeSpan < 360 ? minX + spanX - 1e-6 : minX + spanX
 
-        func sample(at point: MKMapPoint) -> WeatherMapPatch.Pixel? {
-            let cell = WeatherTileID(at: point, zoom: zoom)
-            guard let image = decoded[cell] else { return nil }
-            let u = point.x / tileSize - floor(point.x / tileSize)
-            let v = min(1, max(0, point.y / tileSize - Double(cell.y)))
+        func sampleTile(_ map: [WeatherTileID: DecodedTile], tileZoom: Int, size: Double,
+                        at point: MKMapPoint) -> WeatherMapPatch.Pixel? {
+            let cell = WeatherTileID(at: point, zoom: tileZoom)
+            guard let image = map[cell] else { return nil }
+            let u = point.x / size - floor(point.x / size)
+            let v = min(1, max(0, point.y / size - Double(cell.y)))
             return image.sample(u, v)
         }
 
-        let height = 256
-        let width = min(512, max(256, Int((Double(height) * region.longitudeSpan / max(region.latitudeSpan, 1)).rounded())))
+        func sample(at point: MKMapPoint, allowBackdrop: Bool) -> WeatherMapPatch.Pixel? {
+            if let primary = sampleTile(decoded, tileZoom: zoom, size: tileSize, at: point) {
+                return primary
+            }
+            if allowBackdrop, !fallbackDecoded.isEmpty {
+                return sampleTile(fallbackDecoded, tileZoom: backdropZoom, size: fallbackTileSize, at: point)
+            }
+            return nil
+        }
+
+        // Use a finer output grid when zoomed in so z=5…7 Doppler radar cells
+        // stay crisp on a 2x Retina globe.
+        let highRes = region.latitudeSpan <= 46 && (radar || zoom >= 4)
+        let height = highRes ? 512 : 256
+        let maxWidth = highRes ? 1024 : 512
+        let width = min(maxWidth, max(height, Int((Double(height) * region.longitudeSpan / max(region.latitudeSpan, 1)).rounded())))
         var pixels = [SIMD2<UInt16>](repeating: .zero, count: width * height)
         var vectors = layer == .wind ? [SIMD2<Float>](repeating: .zero, count: width * height) : []
         var count = 0
 
+        // For 1h radar, HTTP 204 marks regions genuinely outside radar coverage,
+        // so keep those cells uncovered when zoomed in instead of masking them
+        // with a coarse z=1 tile.
+        let allowGridBackdrop = !radar
         for row in 0..<height {
             guard !Task.isCancelled else { return nil }
             let lat = region.north - Double(row) / Double(height - 1) * region.latitudeSpan
-            // Web Mercator stops at ±85.05113°; extend the edge sample across the
-            // small polar cap when that edge tile is present so the pole doesn't
-            // show an artificial dark hole on the globe.
             let sampleLat = min(85.05113, max(-85.05113, lat))
             let y = MKMapPoint(CLLocationCoordinate2D(latitude: sampleLat, longitude: 0)).y
             for column in 0..<width {
                 let rawX = minX + Double(column) / Double(width - 1) * spanX
                 let x = column == width - 1 ? min(rawX, maxSampleX) : rawX
-                guard let pixel = sample(at: MKMapPoint(x: x, y: y)) else { continue }
+                guard let pixel = sample(at: MKMapPoint(x: x, y: y), allowBackdrop: allowGridBackdrop) else { continue }
                 let index = row * width + column
                 pixels[index] = SIMD2(UInt16((min(1, max(0, pixel.position)) * 65535).rounded()), 65535)
                 if !vectors.isEmpty { vectors[index] = pixel.wind }
                 count += 1
             }
         }
-        guard count > 0 else { return nil }
+        guard count > 0 || (radar && backdrop != nil) else { return nil }
 
         let cityPoint = MKMapPoint(CLLocationCoordinate2D(latitude: city.latitude, longitude: city.longitude))
-        let citySample = sample(at: cityPoint)
+        let citySample = sample(at: cityPoint, allowBackdrop: true)
         let reading = citySample.map { sample -> String in
             switch layer {
             case .temperature:
@@ -245,6 +331,9 @@ actor GlobeForecasts {
             case .wind:
                 return "\(Int((layer.value(at: sample.position) / 1.609344).rounded())) mph"
             case .precipitation:
+                if radar {
+                    return sample.position <= 0 ? "No echo" : "\(Int((5 + 50 * sample.position).rounded())) dBZ"
+                }
                 let rate = layer.value(at: sample.position)
                 return "\(rate.formatted(.number.precision(.fractionLength(1)))) mm/h"
             case .daylight:
@@ -253,65 +342,151 @@ actor GlobeForecasts {
         }
         return GlobeTileField(source: .live, layer: layer, region: region, date: date,
                               width: width, height: height,
-                              pixels: pixels, vectors: vectors, reading: reading)
+                              pixels: pixels, vectors: vectors, reading: reading,
+                              radar: radar, backdrop: backdrop)
     }
 
-    /// Downloads the tiles covering `region` for `layer` the way iOS 15.6.1
-    /// Weather.app does: one request per 256×256 slippy cell, `scale=1`,
-    /// `colorFormat=agr`, hourly `startTime` for precipitation. Returns nil
-    /// when requests are rejected or no cell came back — the caller then falls
-    /// through to `WeatherMapCache`.
-    private static func liveTile(_ layer: GlobeLayer, region: WeatherRegion,
-                                 city: WorldClockLocation) async -> GlobeTileField? {
-        guard layer != .daylight else { return nil }
-        let country = WeatherMapFetcher.countryCode()
-        // Weather snaps startTime to the top of the UTC hour; every request
-        // for that hour hits the same CDN object.
-        let startTime = Date(timeIntervalSince1970:
-            (Date.now.timeIntervalSince1970 / 3600).rounded(.down) * 3600)
-        // One level finer than the coarse footprint zoom keeps overview and
-        // mid-zoom globes crisp while requesting at most ~9 tiles, capped at
-        // Apple's published baseZoom (6).
-        let zoom = min(6, region.zoom + 1)
-        let cells = liveTileCells(for: region, zoom: zoom)
-        guard !cells.isEmpty else { return nil }
+    static func assembleGlobalBackdrop(layer: GlobeLayer, radar: Bool = false, zoom: Int = 1,
+                                       tiles: [WeatherTileID: Data]) -> GlobeTileField.Backdrop? {
+        let placeholder = WorldClockLocation(name: "", timeZone: .gmt, flag: "", latitude: 0, longitude: 0)
+        guard let field = assembleLiveField(layer: layer, region: .global, city: placeholder,
+                                            zoom: zoom, tiles: tiles, radar: radar) else { return nil }
+        return GlobeTileField.Backdrop(identity: UUID(), width: field.width, height: field.height,
+                                       pixels: field.pixels)
+    }
 
-        // Bounded like the remote config's maxRequestConcurrency.
-        let concurrency = WeatherMapRemoteConfig.maxRequestConcurrency
-        var tiles = [WeatherTileID: Data]()
-        await withTaskGroup(of: (WeatherTileID, Data?).self) { group in
-            var next = cells.startIndex
-            var inFlight = 0
-            func pump() {
-                while next < cells.count, inFlight < concurrency {
-                    let cell = cells[next]; next += 1
-                    let endpoint: WeatherMapEndpoint
-                    switch layer {
-                    case .temperature:
-                        endpoint = .temperature(x: cell.x, y: cell.y, zoom: cell.zoom)
-                    case .precipitation:
-                        endpoint = .precipitationForecast(x: cell.x, y: cell.y, zoom: cell.zoom,
-                                                           startTime: startTime)
-                    case .wind:
-                        endpoint = .wind(x: cell.x, y: cell.y, zoom: cell.zoom)
-                    case .daylight:
-                        continue
-                    }
-                    guard let request = WeatherMapFetcher.request(for: endpoint, signer: signer,
-                                                                  countryCode: country) else { continue }
-                    inFlight += 1
-                    group.addTask { (cell, try? await WeatherMapFetcher.fetch(request)) }
-                }
-            }
-            pump()
-            for await (cell, data) in group {
-                if let data { tiles[cell] = data }
-                inFlight -= 1
-                pump()
+    private func fetchTiles(_ cells: [WeatherTileID], product: ProductKey,
+                            time: Date, stamp: String?,
+                            country: String) async -> [WeatherTileID: Data] {
+        let now = Date.now
+        tileCache = tileCache.filter { now.timeIntervalSince($0.value.fetched) < Self.tileCacheLifetime }
+
+        var result = [WeatherTileID: Data]()
+        var missing = [WeatherTileID]()
+        var seen = Set<WeatherTileID>()
+        for cell in cells where seen.insert(cell).inserted {
+            let key = TileCacheKey(product: product, cell: cell, stamp: stamp)
+            if let hit = tileCache[key] {
+                result[cell] = hit.data
+            } else {
+                missing.append(cell)
             }
         }
-        guard !tiles.isEmpty else { return nil }
-        return assembleLiveField(layer: layer, region: region, city: city, zoom: zoom, tiles: tiles)
+
+        if !missing.isEmpty {
+            let concurrency = WeatherMapRemoteConfig.maxRequestConcurrency
+            let activeSigner = Self.signer
+            var downloaded = [WeatherTileID: Data]()
+            await withTaskGroup(of: (WeatherTileID, Data?).self) { group in
+                var next = missing.startIndex
+                var inFlight = 0
+                func pump() {
+                    while next < missing.count, inFlight < concurrency {
+                        let cell = missing[next]; next += 1
+                        let endpoint: WeatherMapEndpoint
+                        switch product {
+                        case .temperature:
+                            endpoint = .temperature(x: cell.x, y: cell.y, zoom: cell.zoom)
+                        case .precipitationForecast:
+                            endpoint = .precipitationForecast(x: cell.x, y: cell.y, zoom: cell.zoom,
+                                                               startTime: time)
+                        case .precipitationRadar:
+                            endpoint = .precipitationRadar(x: cell.x, y: cell.y, zoom: cell.zoom,
+                                                           frameTime: time)
+                        case .wind:
+                            endpoint = .wind(x: cell.x, y: cell.y, zoom: cell.zoom)
+                        }
+                        guard let request = WeatherMapFetcher.request(for: endpoint, signer: activeSigner,
+                                                                      countryCode: country) else { continue }
+                        inFlight += 1
+                        group.addTask { (cell, try? await WeatherMapFetcher.fetch(request)) }
+                    }
+                }
+                pump()
+                for await (cell, data) in group {
+                    if let data { downloaded[cell] = data }
+                    inFlight -= 1
+                    pump()
+                }
+            }
+            let fetchedAt = Date.now
+            for (cell, data) in downloaded {
+                result[cell] = data
+                let key = TileCacheKey(product: product, cell: cell, stamp: stamp)
+                tileCache[key] = (data, fetchedAt)
+            }
+            if tileCache.count > Self.tileCacheLimit {
+                let overflow = tileCache.count - Self.tileCacheLimit
+                for oldKey in tileCache.sorted(by: { $0.value.fetched < $1.value.fetched }).prefix(overflow).map(\.key) {
+                    tileCache.removeValue(forKey: oldKey)
+                }
+            }
+        }
+        return result
+    }
+
+    /// Downloads the tiles covering `region` for `layer` (and `mode` for
+    /// precipitation: 1h high-res Doppler radar via `precipitationRadarMap`,
+    /// or 12h global model forecast via `precipitationForecast`). Keeps a
+    /// cached global `z = 1` backdrop per product so rapid panning outside the
+    /// zoomed footprint renders live weather immediately.
+    private func liveTile(_ layer: GlobeLayer, mode: PrecipitationMode,
+                          region: WeatherRegion, city: WorldClockLocation) async -> GlobeTileField? {
+        guard let product = ProductKey(layer: layer, mode: mode) else { return nil }
+        let radar = product == .precipitationRadar
+        let country = WeatherMapFetcher.countryCode()
+        let now = Date.now
+        let time: Date
+        let stamp: String?
+        switch product {
+        case .precipitationRadar:
+            time = Date(timeIntervalSince1970: (now.timeIntervalSince1970 / 600).rounded(.down) * 600)
+            stamp = WeatherMapEndpoint.tenMinute(time)
+        case .precipitationForecast:
+            time = Date(timeIntervalSince1970: (now.timeIntervalSince1970 / 3600).rounded(.down) * 3600)
+            stamp = WeatherMapEndpoint.hour(time)
+        case .temperature, .wind:
+            time = now
+            stamp = nil
+        }
+
+        let zoom = Self.liveTileZoom(for: region, layer: layer, radar: radar)
+        let cells = Self.liveTileCells(for: region, zoom: zoom)
+        guard !cells.isEmpty else { return nil }
+
+        var backdropEntry = backdropCache[product].flatMap { entry -> BackdropEntry? in
+            guard now.timeIntervalSince(entry.fetched) < Self.tileCacheLifetime,
+                  entry.stamp == stamp else { return nil }
+            return entry
+        }
+        let globalCells = backdropEntry == nil ? Self.liveTileCells(for: .global, zoom: Self.backdropZoom) : []
+        let allFetched = await fetchTiles(cells + globalCells, product: product,
+                                          time: time, stamp: stamp, country: country)
+
+        if backdropEntry == nil {
+            let z1Tiles = Dictionary(uniqueKeysWithValues: globalCells.compactMap { cell in
+                allFetched[cell].map { (cell, $0) }
+            })
+            if let backdrop = Self.assembleGlobalBackdrop(layer: layer, radar: radar,
+                                                          zoom: Self.backdropZoom, tiles: z1Tiles) {
+                let entry = BackdropEntry(backdrop: backdrop, tiles: z1Tiles, stamp: stamp, fetched: .now)
+                backdropCache[product] = entry
+                backdropEntry = entry
+            }
+        }
+
+        let regionTiles = Dictionary(uniqueKeysWithValues: cells.compactMap { cell in
+            allFetched[cell].map { (cell, $0) }
+        })
+        guard !regionTiles.isEmpty || backdropEntry != nil else { return nil }
+        return Self.assembleLiveField(
+            layer: layer, region: region, city: city, zoom: zoom,
+            tiles: regionTiles,
+            radar: radar,
+            backdropTiles: backdropEntry?.tiles,
+            backdropZoom: Self.backdropZoom,
+            backdrop: backdropEntry?.backdrop
+        )
     }
 
     func cached(_ key: GlobeForecastKey) -> GlobeForecast? {
@@ -326,7 +501,8 @@ actor GlobeForecasts {
             // This request is for the viewport coordinates. It works with
             // Weather closed and has no dependency on the user's saved places.
             result = .live(try await AppleWeatherService.shared.field(for: key.region))
-        } else if let layer = await Self.liveTile(key.layer, region: key.region, city: city) {
+        } else if let layer = await liveTile(key.layer, mode: key.precipitationMode,
+                                             region: key.region, city: city) {
             // Same wire format Weather.app sends (see WeatherMapEndpoint and
             // docs/weather-auth-path.md), fetched with the HHMAC signer.
             result = .tiles(layer)

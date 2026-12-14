@@ -203,6 +203,9 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
     private var frameTextures: [Date: MTLTexture] = [:]
     /// The two hours the globe is drawing between, and how far across it sits.
     private var blend: (earlier: MTLTexture, later: MTLTexture, progress: Float)?
+    /// Full-globe fallback texture for live tile mode, reused across pans.
+    private var backdropIdentity: UUID?
+    private var backdropTexture: MTLTexture?
 
     /// Made the first time the wind layer is shown.
     private lazy var particles: WindParticles? = WindParticles(resources: resources)
@@ -231,7 +234,7 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
         weatherLayer = layer
         cachedTileMode = 0
         if let tiles, tiles.layer == layer {
-            cachedTileMode = layer == .precipitation && tiles.source == .cache ? 2 : 1
+            cachedTileMode = tiles.radar ? 2 : 1
             guard weatherIdentity != tiles.identity else { return }
             let width = tiles.width, height = tiles.height
             guard tiles.pixels.count == width * height,
@@ -245,11 +248,30 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
             weatherIdentity = tiles.identity
             weatherRegion = tiles.region
             weatherCoverage = .grid
+            if let backdrop = tiles.backdrop {
+                if backdropIdentity != backdrop.identity,
+                   backdrop.pixels.count == backdrop.width * backdrop.height,
+                   let globalTex = resources.device.makeTexture(descriptor: .texture2DDescriptor(
+                    pixelFormat: .rg16Unorm, width: backdrop.width, height: backdrop.height, mipmapped: false)) {
+                    backdrop.pixels.withUnsafeBytes { bytes in
+                        globalTex.replace(region: MTLRegionMake2D(0, 0, backdrop.width, backdrop.height),
+                                          mipmapLevel: 0, withBytes: bytes.baseAddress!,
+                                          bytesPerRow: backdrop.width * MemoryLayout<SIMD2<UInt16>>.stride)
+                    }
+                    backdropIdentity = backdrop.identity
+                    backdropTexture = globalTex
+                }
+            } else {
+                backdropIdentity = nil
+                backdropTexture = nil
+            }
             blend = (texture, texture, 0)
             setWind(WindField(region: tiles.region, width: width, height: height, vectors: tiles.vectors),
                     region: tiles.region, coverage: .grid)
             return
         }
+        backdropIdentity = nil
+        backdropTexture = nil
         guard let field, layer != .daylight, let bracket = field.bracket(at: instant) else {
             blend = nil
             frameTextures.removeAll()
@@ -343,6 +365,7 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
         let weatherBounds = (blend == nil ? nil : weatherRegion).map {
             SIMD4(Float($0.north), Float($0.west), Float($0.latitudeSpan), Float($0.longitudeSpan))
         } ?? .zero
+        let hasBackdrop = cachedTileMode > 0.5 && backdropTexture != nil
         var uniforms = Uniforms(
             front: [cos(lat) * cos(lon), cos(lat) * sin(lon), sin(lat), 0],
             east: [-sin(lon), cos(lon), 0, 0],
@@ -353,7 +376,8 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
             weatherState: [Float(drawnLayer.rawValue), cachedTileMode,
                            Float(drawnLayer.overlayOpacity), Float(GlobeLayer.allCases.count + 1)],
             weatherScale: [Float(GlobeLayer.wind.domain.upperBound),
-                           Float(WeatherSample.windComponentLimit), blend?.progress ?? 0,
+                           Float(WeatherSample.windComponentLimit),
+                           cachedTileMode > 0.5 ? (hasBackdrop ? 1 : 0) : (blend?.progress ?? 0),
                            blend == nil ? -1 : (weatherCoverage == .point ? 1 : 0)]
         )
 
@@ -364,7 +388,8 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
         encoder.setFragmentTexture(resources.clouds, index: 2)
         encoder.setFragmentTexture(blend?.earlier ?? resources.emptyWeather, index: 3)
         encoder.setFragmentTexture(resources.colorRamps, index: 4)
-        encoder.setFragmentTexture(blend?.later ?? resources.emptyWeather, index: 5)
+        encoder.setFragmentTexture(hasBackdrop ? (backdropTexture ?? resources.emptyWeather)
+                                               : (blend?.later ?? resources.emptyWeather), index: 5)
         encoder.setFragmentTexture(trail, index: 6)
         encoder.setFragmentTexture(resources.borders, index: 7)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
@@ -441,18 +466,58 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
         float longitude = earth.x * 360.0 - 180.0;
         float offset = fmod(longitude - globe.weatherRegion.y + 360.0, 360.0);
         float2 uv = float2(offset / globe.weatherRegion.w, (globe.weatherRegion.x - latitude) / globe.weatherRegion.z);
-        if (any(uv < 0.0) || any(uv > 1.0)) { return float4(0.0); }
+        bool inRegion = all(uv >= 0.0) && all(uv <= 1.0);
 
         // Map the grid boundary to the centers of its first and last samples.
         constexpr sampler field(address::clamp_to_edge, filter::linear);
-        float2 size = float2(weather.get_width(), weather.get_height());
-        float2 grid = (uv * (size - 1.0) + 0.5) / size;
-        // Blend the two forecast hours in stored units, before any colour is
-        // chosen, the way Apple's own tweening pass does.
-        float4 reading = mix(weather.sample(field, grid),
-                             weatherLater.sample(field, grid),
-                             globe.weatherScale.z);
-        available = globe.weatherState.y > 0.5 ? reading.g : 1.0;
+        float4 reading = float4(0.0);
+        if (globe.weatherState.y > 0.5) {
+            float2 detailSample = float2(0.0);
+            float detailWeight = 0.0;
+            if (inRegion) {
+                float2 size = float2(weather.get_width(), weather.get_height());
+                float2 grid = (uv * (size - 1.0) + 0.5) / size;
+                detailSample = weather.sample(field, grid).rg;
+                detailWeight = detailSample.y;
+                if (globe.weatherScale.z > 0.5) {
+                    // Feather the outer 2% of a zoomed box into the global backdrop
+                    // so fast pans never show a hard seam between zoom levels.
+                    float edgeX = globe.weatherRegion.w >= 359.5 ? 1.0
+                        : min(smoothstep(0.0, 0.02, uv.x), smoothstep(0.0, 0.02, 1.0 - uv.x));
+                    float edgeY = globe.weatherRegion.z >= 179.5 ? 1.0
+                        : min(smoothstep(0.0, 0.02, uv.y), smoothstep(0.0, 0.02, 1.0 - uv.y));
+                    detailWeight *= min(edgeX, edgeY);
+                }
+            }
+            if (detailWeight >= 0.999 || globe.weatherScale.z < 0.5) {
+                reading.rg = detailSample;
+            } else {
+                float2 bSize = float2(weatherLater.get_width(), weatherLater.get_height());
+                float2 bGrid = (earth * (bSize - 1.0) + 0.5) / bSize;
+                float2 baseSample = weatherLater.sample(field, bGrid).rg;
+                float dMask = detailSample.y;
+                float bMask = baseSample.y;
+                float dPos = dMask > 0.0001 ? detailSample.x / dMask : 0.0;
+                float bPos = bMask > 0.0001 ? baseSample.x / bMask : 0.0;
+                float outMask = max(dMask, bMask);
+                float outPos = (dMask > 0.0 && bMask > 0.0)
+                    ? mix(bPos, dPos, detailWeight)
+                    : (dMask > 0.0 ? dPos : bPos);
+                reading.rg = float2(outPos * outMask, outMask);
+            }
+            available = reading.g;
+            if (available <= 0.0001) { return float4(0.0); }
+        } else {
+            if (!inRegion) { return float4(0.0); }
+            float2 size = float2(weather.get_width(), weather.get_height());
+            float2 grid = (uv * (size - 1.0) + 0.5) / size;
+            // Blend the two forecast hours in stored units, before any colour is
+            // chosen, the way Apple's own tweening pass does.
+            reading = mix(weather.sample(field, grid),
+                          weatherLater.sample(field, grid),
+                          globe.weatherScale.z);
+            available = 1.0;
+        }
         float coverage = available;
         // One place's forecast is drawn as a halo around it, fading well
         // before the region's edge, rather than as though it held across the
@@ -479,8 +544,10 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
             position = min(speed / ceiling, 1.0);
 
             // The particles' trails, kept in the same region coordinates.
-            constexpr sampler trailSampler(address::clamp_to_edge, filter::linear);
-            streak = smoothstep(0.04, 0.85, trails.sample(trailSampler, uv).r);
+            if (inRegion) {
+                constexpr sampler trailSampler(address::clamp_to_edge, filter::linear);
+                streak = smoothstep(0.04, 0.85, trails.sample(trailSampler, uv).r);
+            }
         } else {
             position = layer == 1.0 ? reading.r : reading.g;
         }

@@ -3,6 +3,26 @@ import Foundation
 import Security
 import WeatherKit
 
+enum PrecipitationMode: Int, CaseIterable, Identifiable, Sendable {
+    case oneHour, twelveHour
+
+    var id: Int { rawValue }
+
+    var shortTitle: String {
+        switch self {
+        case .oneHour: "1h"
+        case .twelveHour: "12h"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .oneHour: "Next-Hour Radar"
+        case .twelveHour: "12-Hour Forecast"
+        }
+    }
+}
+
 enum GlobeLayer: Int, CaseIterable, Identifiable {
     case daylight, temperature, precipitation, wind
 
@@ -112,7 +132,7 @@ struct GlobeMenu {
 
 struct WeatherRegion: Hashable, Sendable {
     static let side = 5
-    static let mapZoom = 14.0
+    static let mapZoom = 20.0
     let latitude: Double
     let longitude: Double
 
@@ -129,19 +149,33 @@ struct WeatherRegion: Hashable, Sendable {
         }
         // Any footprint that reaches near either pole views meridians wrapping
         // across the far side of the pole, so it needs all 360° of longitude;
-        // away from the poles, size longitude span at the poleward edge rather
-        // than the region's clamped center latitude.
+        // away from the poles, use the spherical-cap longitude extent around
+        // the region's snapped latitude so zoomed footprints stay tight.
         let poleward = max(abs(north), abs(north - latitudeSpan))
-        if globeSpan == 180 || poleward >= 84 { return 360 }
-        return min(360, 1.4 * latitudeSpan / max(0.15, cos(poleward * .pi / 180)))
+        if latitudeSpan >= 179.9 || poleward >= 84 { return 360 }
+        let radius = min(89.0, latitudeSpan * 0.65) * .pi / 180
+        let ratio = sin(radius) / max(1e-6, cos(abs(latitude) * .pi / 180))
+        if ratio >= 0.99 { return 360 }
+        return min(360, 2 * asin(ratio) * 180 / .pi + latitudeSpan / 8)
+    }
+
+    static let global = WeatherRegion(global: ())
+
+    private init(global: Void) {
+        globeSpan = 180
+        latitude = 0
+        longitude = 0
     }
 
     init(camera: GlobeCamera) {
-        // Pad and snap the footprint so a small drag reuses the same forecast,
-        // sizing to the viewport's wider horizontal/corner extent so corners
-        // and high-latitude limbs never show missing wedges.
-        let degrees = 2 * asin(min(1, 0.65 / (0.46 * camera.zoom))) * 180 / Double.pi
-        let span = min(180.0, pow(2, ceil(log2(max(8, degrees * 1.15)))))
+        // Pad and snap the footprint in half-power-of-2 steps so small drags
+        // reuse the same forecast while high zoom stays tight enough to fetch
+        // crisp z=6…7 Doppler radar tiles.
+        let vertical = asin(min(1, 0.55 / (0.46 * camera.zoom))) * 180 / .pi
+        let corner = asin(min(1, 0.79 / (0.46 * camera.zoom))) * 180 / .pi
+        let polarWeight = min(1, abs((camera.latitude / 15).rounded() * 15) / 60)
+        let raw = max(4.0, 2 * (vertical + (corner - vertical) * polarWeight) * 1.15)
+        let span = min(180.0, pow(2, ceil(2 * log2(raw)) / 2))
         globeSpan = span
         let step = span / 8
         latitude = min(90 - span / 2, max(-90 + span / 2, (camera.latitude / step).rounded() * step))
@@ -286,6 +320,16 @@ struct GlobeTileField: Sendable {
     /// `weather-map.apple.com`, or Weather's on-device CFURLCache.
     enum Source: Sendable { case live, cache }
 
+    /// Full-globe equirectangular fallback (`-180…180°`, `-90…90°`) uploaded
+    /// once per layer so fast pans outside the current zoomed footprint still
+    /// render live weather everywhere on Earth until finer tiles arrive.
+    struct Backdrop: Sendable {
+        let identity: UUID
+        let width: Int
+        let height: Int
+        let pixels: [SIMD2<UInt16>]
+    }
+
     let identity = UUID()
     let source: Source
     let layer: GlobeLayer
@@ -298,6 +342,8 @@ struct GlobeTileField: Sendable {
     let pixels: [SIMD2<UInt16>] // colour-scale position, valid-data mask
     let vectors: [SIMD2<Float>] // signed east/north km/h for the wind layer
     let reading: String?
+    var radar: Bool = false
+    var backdrop: Backdrop? = nil
 }
 
 actor AppleWeatherService {

@@ -87,7 +87,8 @@ enum WeatherMapCache {
             let field = GlobeTileField(source: .cache, layer: layer, region: region, date: date,
                                        width: side, height: side,
                                        pixels: pixels, vectors: vectors,
-                                       reading: reading(layer: layer, sample: sample(cityPoint)))
+                                       reading: reading(layer: layer, sample: sample(cityPoint)),
+                                       radar: layer == .precipitation)
             return (field, true)
         }
     }

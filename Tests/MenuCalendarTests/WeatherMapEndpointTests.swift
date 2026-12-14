@@ -51,6 +51,12 @@ final class WeatherMapEndpointTests: XCTestCase {
         XCTAssertEqual(wind.path, "/v1/mapOverlay/wind")
         let windItems = try XCTUnwrap(URLComponents(string: wind.absoluteString)?.queryItems)
         XCTAssertTrue(windItems.contains { $0.name == "colorFormat" && $0.value == "agr" })
+        let radarTime = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-14T23:27:00Z"))
+        let radar = try XCTUnwrap(WeatherMapEndpoint.precipitationRadar(x: 37, y: 48, zoom: 7, frameTime: radarTime)
+            .url(countryCode: "US"))
+        XCTAssertEqual(radar.path, "/v1/mapOverlay/precipitationRadarMap")
+        let radarItems = try XCTUnwrap(URLComponents(string: radar.absoluteString)?.queryItems)
+        XCTAssertTrue(radarItems.contains { $0.name == "frameTime" && $0.value == "2026-12-14T23:20Z" })
     }
 
     func testRequestHeadersMatchTheCapture() throws {

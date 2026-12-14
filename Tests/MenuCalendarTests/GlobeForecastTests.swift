@@ -160,8 +160,38 @@ final class GlobeForecastTests: XCTestCase {
         ))
         XCTAssertEqual(field.pixels.count, field.width * field.height)
         XCTAssertEqual(field.reading, "8.0 mm/h")
+        XCTAssertFalse(field.radar)
         // Polar cap extends edge coverage cleanly instead of leaving a dark hole at 90°N.
         XCTAssertEqual(field.pixels[0].y, UInt16.max)
+    }
+
+    func testPrecipitationRadar1hDecodingUnitsAndHighResGrid() throws {
+        // 1h Doppler radar encodes linear 5..55 dBZ across 0..254; byte 127 ≈ 30 dBZ, byte 0 = No echo.
+        let rainPNG = try makeGrayscale8PNG { _, _ in 127 }
+        let dryPNG = try makeGrayscale8PNG { _, _ in 0 }
+        let ny = WorldClockLocation(name: "New York", timeZone: .gmt, flag: "", latitude: 40.7128, longitude: -74.0060)
+        let zoomedRegion = WeatherRegion(camera: GlobeCamera(latitude: ny.latitude, longitude: ny.longitude, zoom: 14.0))
+        let z = GlobeForecasts.liveTileZoom(for: zoomedRegion, layer: .precipitation, radar: true)
+        XCTAssertGreaterThanOrEqual(z, 6)
+
+        let cells = GlobeForecasts.liveTileCells(for: zoomedRegion, zoom: z)
+        let rainTiles = Dictionary(uniqueKeysWithValues: cells.map { ($0, rainPNG) })
+        let field = try XCTUnwrap(GlobeForecasts.assembleLiveField(
+            layer: .precipitation, region: zoomedRegion, city: ny, zoom: z,
+            tiles: rainTiles, radar: true
+        ))
+        XCTAssertTrue(field.radar)
+        XCTAssertEqual(field.height, 512)
+        XCTAssertEqual(field.pixels.count, field.width * field.height)
+        XCTAssertEqual(field.reading, "30 dBZ")
+
+        let dryTiles = Dictionary(uniqueKeysWithValues: cells.map { ($0, dryPNG) })
+        let dry = try XCTUnwrap(GlobeForecasts.assembleLiveField(
+            layer: .precipitation, region: zoomedRegion, city: ny, zoom: z,
+            tiles: dryTiles, radar: true
+        ))
+        XCTAssertEqual(dry.reading, "No echo")
+        XCTAssertEqual(dry.pixels[(dry.height / 2) * dry.width + (dry.width / 2)].y, UInt16.max)
     }
 
     func testWind16BitLiveTileDecodingAndReading() throws {
@@ -176,6 +206,36 @@ final class GlobeForecastTests: XCTestCase {
         XCTAssertEqual(field.pixels.count, field.width * field.height)
         XCTAssertEqual(field.vectors.count, field.width * field.height)
         XCTAssertEqual(field.reading, "13 mph")
+    }
+
+    func testBackdropFillsOutOfViewportCityReadingAndMissingRegionalPixels() throws {
+        // Global z=1 tiles with 14°C everywhere in western hemisphere (New York) and 28°C in east.
+        let westByte = UInt8((GlobeLayer.temperature.encode(14.0) * 254).rounded())
+        let eastByte = UInt8((GlobeLayer.temperature.encode(28.0) * 254).rounded())
+        let z1Tiles: [WeatherTileID: Data] = [
+            WeatherTileID(x: 0, y: 0, zoom: 1): try makeGrayscale8PNG { _, _ in westByte },
+            WeatherTileID(x: 1, y: 0, zoom: 1): try makeGrayscale8PNG { _, _ in eastByte },
+            WeatherTileID(x: 0, y: 1, zoom: 1): try makeGrayscale8PNG { _, _ in westByte },
+            WeatherTileID(x: 1, y: 1, zoom: 1): try makeGrayscale8PNG { _, _ in eastByte },
+        ]
+        let backdrop = try XCTUnwrap(GlobeForecasts.assembleGlobalBackdrop(layer: .temperature, zoom: 1, tiles: z1Tiles))
+        XCTAssertEqual(backdrop.pixels.count, backdrop.width * backdrop.height)
+
+        // Zoomed-in region over Mogadishu with an empty regional tile map (simulating partial failure),
+        // while New York is the selected city far away in the western hemisphere.
+        let newYork = WorldClockLocation(name: "New York", timeZone: .gmt, flag: "", latitude: 40.7128, longitude: -74.0060)
+        let mogadishuRegion = WeatherRegion(camera: GlobeCamera(latitude: 2.0469, longitude: 45.3182, zoom: 5.0))
+        let field = try XCTUnwrap(GlobeForecasts.assembleLiveField(
+            layer: .temperature, region: mogadishuRegion, city: newYork, zoom: 4,
+            tiles: [:], backdropTiles: z1Tiles, backdropZoom: 1, backdrop: backdrop
+        ))
+        XCTAssertNotNil(field.backdrop)
+        XCTAssertEqual(field.backdrop?.identity, backdrop.identity)
+        XCTAssertEqual(field.reading, "14°C")
+        // Mogadishu pixel should fall back to eastern hemisphere 28°C rather than staying empty.
+        let centerPixel = field.pixels[(field.height / 2) * field.width + (field.width / 2)]
+        XCTAssertEqual(centerPixel.y, UInt16.max)
+        XCTAssertEqual(GlobeLayer.temperature.value(at: Double(centerPixel.x) / Double(UInt16.max)), 28.0, accuracy: 1.0)
     }
 
     func testPolarAndHighLatitudeRegionCoversEntireGlobeViewport() {

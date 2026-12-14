@@ -33,6 +33,7 @@ enum WeatherMapEndpoint {
 
     case temperature(x: Int, y: Int, zoom: Int)
     case precipitationForecast(x: Int, y: Int, zoom: Int, startTime: Date)
+    case precipitationRadar(x: Int, y: Int, zoom: Int, frameTime: Date)
     case wind(x: Int, y: Int, zoom: Int)
     case airQuality(x: Int, y: Int, zoom: Int, country: String)
 
@@ -42,6 +43,7 @@ enum WeatherMapEndpoint {
         switch self {
         case .temperature: "/v1/mapOverlay/temperature"
         case .precipitationForecast: "/v1/mapOverlay/precipitationForecast"
+        case .precipitationRadar: "/v1/mapOverlay/precipitationRadarMap"
         case .wind: "/v1/mapOverlay/wind"
         case .airQuality: "/v1/mapOverlay/airQuality"
         }
@@ -52,6 +54,7 @@ enum WeatherMapEndpoint {
         switch self {
         case .temperature(_, _, let zoom),
              .precipitationForecast(_, _, let zoom, _),
+             .precipitationRadar(_, _, let zoom, _),
              .wind(_, _, let zoom),
              .airQuality(_, _, let zoom, _):
             return zoom
@@ -64,6 +67,7 @@ enum WeatherMapEndpoint {
         switch self {
         case .temperature(let x, let y, _),
              .precipitationForecast(let x, let y, _, _),
+             .precipitationRadar(let x, let y, _, _),
              .wind(let x, let y, _),
              .airQuality(let x, let y, _, _):
             column = x; row = y
@@ -76,6 +80,8 @@ enum WeatherMapEndpoint {
         switch self {
         case .precipitationForecast(_, _, _, let start):
             items.append(URLQueryItem(name: "startTime", value: Self.hour(start)))
+        case .precipitationRadar(_, _, _, let frame):
+            items.append(URLQueryItem(name: "frameTime", value: Self.tenMinute(frame)))
         case .airQuality(_, _, _, let country):
             items.append(URLQueryItem(name: "country", value: country))
         case .temperature, .wind:
@@ -93,6 +99,14 @@ enum WeatherMapEndpoint {
     static func hour(_ date: Date) -> String {
         let seconds = date.timeIntervalSince1970
         let floored = (seconds / 3600).rounded(.down) * 3600
+        return Self.formatter.string(from: Date(timeIntervalSince1970: floored))
+    }
+
+    /// `frameTime` for the 1-hour high-resolution Doppler radar product snaps
+    /// to 10-minute UTC boundaries (`yyyy-MM-dd'T'HH:mm'Z'`).
+    static func tenMinute(_ date: Date) -> String {
+        let seconds = date.timeIntervalSince1970
+        let floored = (seconds / 600).rounded(.down) * 600
         return Self.formatter.string(from: Date(timeIntervalSince1970: floored))
     }
 
