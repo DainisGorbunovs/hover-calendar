@@ -2,6 +2,7 @@ import CoreGraphics
 import Foundation
 import ImageIO
 import MapKit
+import simd
 import XCTest
 @testable import MenuCalendar
 
@@ -175,5 +176,43 @@ final class GlobeForecastTests: XCTestCase {
         XCTAssertEqual(field.pixels.count, field.width * field.height)
         XCTAssertEqual(field.vectors.count, field.width * field.height)
         XCTAssertEqual(field.reading, "13 mph")
+    }
+
+    func testPolarAndHighLatitudeRegionCoversEntireGlobeViewport() {
+        let viewport = CGSize(width: 270, height: 221)
+        for camLat in [-82.0, -70.0, -45.0, 0.0, 51.5, 70.0, 82.0] {
+            for camZoom in [0.78, 1.02, 1.6, 2.5, 3.5, 6.0, 10.0, 14.0] {
+                let camera = GlobeCamera(latitude: camLat, longitude: -40.0, zoom: camZoom)
+                let region = WeatherRegion(camera: camera)
+                let lat = camera.latitude * .pi / 180
+                let lon = camera.longitude * .pi / 180
+                let front = SIMD3<Double>(cos(lat) * cos(lon), cos(lat) * sin(lon), sin(lat))
+                let east = SIMD3<Double>(-sin(lon), cos(lon), 0)
+                let north = SIMD3<Double>(-sin(lat) * cos(lon), -sin(lat) * sin(lon), cos(lat))
+                let diameter = 2.0 * Double(GlobeCamera.radius(in: viewport, zoom: camera.zoom))
+                let vx = Double(viewport.width) / diameter
+                let vy = Double(viewport.height) / diameter
+
+                for ix in 0...10 {
+                    for iy in 0...10 {
+                        let sx = -1.0 + 2.0 * Double(ix) / 10.0
+                        let sy = -1.0 + 2.0 * Double(iy) / 10.0
+                        let dx = sx * vx, dy = sy * vy
+                        let d2 = dx * dx + dy * dy
+                        guard d2 < 0.999 else { continue }
+                        let depth = sqrt(max(0.0001, 1.0 - d2))
+                        let n = simd_normalize(front * depth + east * dx + north * dy)
+                        let pLat = asin(min(1, max(-1, n.z))) * 180 / .pi
+                        let pLon = atan2(n.y, n.x) * 180 / .pi
+                        let offset = ((pLon - region.west).truncatingRemainder(dividingBy: 360) + 360)
+                            .truncatingRemainder(dividingBy: 360)
+                        let u = offset / region.longitudeSpan
+                        let v = (region.north - pLat) / region.latitudeSpan
+                        XCTAssertTrue((0...1).contains(u) && (0...1).contains(v),
+                                      "Uncovered viewport point at camLat=\(camLat) zoom=\(camZoom) p=(\(pLat),\(pLon)) uv=(\(u),\(v)) region=(\(region.north),\(region.west),\(region.latitudeSpan),\(region.longitudeSpan))")
+                    }
+                }
+            }
+        }
     }
 }

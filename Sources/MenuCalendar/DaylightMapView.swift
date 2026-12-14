@@ -170,9 +170,9 @@ struct DaylightMapView: View {
         // last settled footprint, and the heatmap tracks the geography instead
         // of jumping with every pointer move.
         .task(id: cameraGeneration) {
-            guard layer != .daylight, !regionalMap else { return }
+            guard layer != .daylight, !regionalMap, pinchStart == nil, dragStart == nil else { return }
             try? await Task.sleep(nanoseconds: 300_000_000)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, pinchStart == nil, dragStart == nil else { return }
             fetchCamera = camera
         }
         .onChange(of: regionalMap) { isRegional in
@@ -320,6 +320,7 @@ struct DaylightMapView: View {
                 dragStart = nil
                 dragSample = nil
                 dragVelocity = .zero
+                cameraGeneration &+= 1
             }
     }
 
@@ -327,6 +328,7 @@ struct DaylightMapView: View {
         if event.phase.contains(.cancelled) {
             if let pinchStart { transition(to: pinchStart) }
             pinchStart = nil
+            cameraGeneration &+= 1
             return
         }
         if event.phase.contains(.began) { pinchStart = nil }
@@ -353,6 +355,7 @@ struct DaylightMapView: View {
     private func endMagnification(around point: CGPoint, in size: CGSize) {
         guard pinchStart != nil else { return }
         pinchStart = nil
+        cameraGeneration &+= 1
 
         let zoom = camera.zoom
         let overview = GlobeCamera.overviewZoom

@@ -58,6 +58,14 @@ final class CalendarPanel: NSPanel {
     }
 
     override func sendEvent(_ event: NSEvent) {
+        if [.beginGesture, .magnify, .scrollWheel, .leftMouseDown].contains(event.type) {
+            let pointer = convertPoint(fromScreen: NSEvent.mouseLocation)
+            if input.scrollSurface(at: event.locationInWindow) != nil
+                || input.scrollSurface(at: pointer) != nil
+                || input.overWeatherMap(at: event.locationInWindow) {
+                input.ensureActive()
+            }
+        }
         if [.scrollWheel, .magnify, .endGesture].contains(event.type), input.overWeatherMap(at: event.locationInWindow) {
             super.sendEvent(event)
             return

@@ -14,6 +14,7 @@ struct PopupPinch {
         private var scale: CGFloat = 1
 
         mutating func update(phase: NSEvent.Phase, delta: CGFloat, point: CGPoint, bounds: CGRect) -> PopupPinch? {
+            guard !phase.contains(.mayBegin) else { return nil }
             if phase.contains(.began) { reset() }
             if anchor == nil {
                 guard !phase.contains(.ended), !phase.contains(.cancelled), bounds.contains(point) else { return nil }
@@ -103,6 +104,8 @@ final class PopupInput {
     private var previousApp: NSRunningApplication?
     private var restoreTask: Task<Void, Never>?
     private var activationPending = false
+    private var lastActivationAttempt: TimeInterval = 0
+    private var lastContactPinchTime: TimeInterval = 0
 
     var isPinching: Bool { source != nil }
 
@@ -126,17 +129,30 @@ final class PopupInput {
         }
         let point = panel.convertPoint(fromScreen: screenPoint)
         let hovered = scrollSurface(at: point) != nil || overWeatherMap(at: point)
-        guard hovered != overGestureSurface else { return }
         if hovered {
-            overGestureSurface = true
-            restoreTask?.cancel()
-            if !NSApp.isActive, !activationPending {
-                previousApp = NSWorkspace.shared.frontmostApplication
-                requestActivation()
-            }
-            panel.makeKey()
+            ensureActive()
         } else if overGestureSurface {
             leaveCanvas()
+        }
+    }
+
+    func ensureActive() {
+        guard active, let panel, panel.isVisible else { return }
+        let wasHovered = overGestureSurface
+        overGestureSurface = true
+        restoreTask?.cancel()
+        if !NSApp.isActive, !activationPending {
+            let now = ProcessInfo.processInfo.systemUptime
+            if !wasHovered || now - lastActivationAttempt >= 0.4 {
+                if previousApp == nil {
+                    previousApp = NSWorkspace.shared.frontmostApplication
+                }
+                lastActivationAttempt = now
+                requestActivation()
+            }
+        }
+        if !wasHovered || !panel.isKeyWindow {
+            panel.makeKey()
         }
     }
 
@@ -213,20 +229,44 @@ final class PopupInput {
     }
 
     func send(_ event: NSEvent) -> Bool {
-        guard active, overGestureSurface, event.type == .magnify || event.type == .endGesture else { return false }
-        if source == .contacts { return true }
-
+        guard active, event.type == .magnify || event.type == .endGesture else { return false }
         let phase = event.type == .endGesture ? NSEvent.Phase.ended : event.phase
+        guard !phase.contains(.mayBegin) else { return false }
+
+        let complete = phase.contains(.ended) || phase.contains(.cancelled)
+        if source == .contacts {
+            let now = ProcessInfo.processInfo.systemUptime
+            if !complete, now - lastContactPinchTime < 0.12 {
+                return true
+            }
+            // Indirect touch updates stopped arriving (e.g., AppKit promoted the
+            // gesture to native `.magnify` or dropped `touchesEnded`); hand off
+            // cleanly instead of swallowing native magnification events.
+            indirect.reset()
+            if complete {
+                if let surface = pinchSurface, let view = view(for: surface),
+                   let pinch = tracker.update(phase: phase, delta: 0, point: .zero, bounds: view.bounds) {
+                    emit(pinch, to: surface)
+                }
+                source = nil
+                pinchSurface = nil
+                return true
+            }
+            source = nil
+        }
+
         let delta = event.type == .magnify ? event.magnification : 0
-        let hit = scrollSurface(at: event.locationInWindow)
+        let windowPoint = scrollSurface(at: event.locationInWindow) != nil
+            ? event.locationInWindow
+            : panel.map { $0.convertPoint(fromScreen: NSEvent.mouseLocation) } ?? event.locationInWindow
+        let hit = scrollSurface(at: windowPoint)
         guard let surface = phase.contains(.began) ? hit : pinchSurface ?? hit,
               let view = view(for: surface) else { return false }
 
-        let point = view.convert(event.locationInWindow, from: nil)
+        let point = view.convert(windowPoint, from: nil)
         guard let pinch = tracker.update(phase: phase, delta: delta, point: point, bounds: view.bounds)
         else { return false }
 
-        let complete = phase.contains(.ended) || phase.contains(.cancelled)
         source = complete ? nil : .native
         pinchSurface = complete ? nil : surface
         indirect.reset()
@@ -235,7 +275,7 @@ final class PopupInput {
     }
 
     func observeTouches(_ event: NSEvent, in view: NSView, ending: Bool = false, cancelled: Bool = false) -> Bool {
-        guard active, overGestureSurface, let panel else { return false }
+        guard active, let panel else { return false }
         let windowPoint = panel.convertPoint(fromScreen: NSEvent.mouseLocation)
         guard let surface = pinchSurface ?? scrollSurface(at: windowPoint),
               let target = self.view(for: surface) else { return false }
@@ -280,6 +320,7 @@ final class PopupInput {
 
         source = .contacts
         pinchSurface = surface
+        lastContactPinchTime = ProcessInfo.processInfo.systemUptime
         emit(pinch, to: surface)
         return true
     }

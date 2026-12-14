@@ -124,13 +124,23 @@ struct WeatherRegion: Hashable, Sendable {
     private var globeSpan: Double?
     var latitudeSpan: Double { globeSpan ?? 10.1 }
     var longitudeSpan: Double {
-        if globeSpan == 180 { return 360 }
-        return min(globeSpan == nil ? 64 : 360, (globeSpan == nil ? 1.25 : 1.4) * latitudeSpan / max(0.15, cos(latitude * .pi / 180)))
+        if globeSpan == nil {
+            return min(64, 1.25 * latitudeSpan / max(0.15, cos(latitude * .pi / 180)))
+        }
+        // Any footprint that reaches near either pole views meridians wrapping
+        // across the far side of the pole, so it needs all 360° of longitude;
+        // away from the poles, size longitude span at the poleward edge rather
+        // than the region's clamped center latitude.
+        let poleward = max(abs(north), abs(north - latitudeSpan))
+        if globeSpan == 180 || poleward >= 84 { return 360 }
+        return min(360, 1.4 * latitudeSpan / max(0.15, cos(poleward * .pi / 180)))
     }
 
     init(camera: GlobeCamera) {
-        // Pad and snap the footprint so a small drag reuses the same forecast.
-        let degrees = 2 * asin(min(1, 0.5 / (0.46 * camera.zoom))) * 180 / Double.pi
+        // Pad and snap the footprint so a small drag reuses the same forecast,
+        // sizing to the viewport's wider horizontal/corner extent so corners
+        // and high-latitude limbs never show missing wedges.
+        let degrees = 2 * asin(min(1, 0.65 / (0.46 * camera.zoom))) * 180 / Double.pi
         let span = min(180.0, pow(2, ceil(log2(max(8, degrees * 1.15)))))
         globeSpan = span
         let step = span / 8
