@@ -27,7 +27,9 @@ struct GlobeLayerReading: View {
                     Text(reading).font(.system(size: 12, weight: .semibold).monospacedDigit())
                 }
                 Link("Apple Weather", destination: URL(string: "https://weatherkit.apple.com/legal-attribution.html")!)
-                Text("Cached · " + field.date.formatted(date: .omitted, time: .shortened))
+                if field.source == .cache {
+                    Text("Cached · " + field.date.formatted(date: .omitted, time: .shortened))
+                }
             case .unavailable:
                 Text(AppleWeatherService.entitled ? "Forecast unavailable" : "No cached coverage")
             case nil:

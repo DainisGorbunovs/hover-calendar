@@ -62,8 +62,8 @@ final class WeatherMapCacheTests: XCTestCase {
         let globe = try XCTUnwrap(WeatherMapCache.globe(layer: .precipitation, city: city,
             region: WeatherRegion(camera: GlobeCamera(latitude: 0, longitude: 0, zoom: 1)), at: date, directory: root))
         XCTAssertEqual(globe.reading, "30 dBZ")
-        XCTAssertEqual(globe.pixels[globe.side * (globe.side / 4)].x, UInt16.max / 2, accuracy: 1)
-        let southern = globe.pixels[globe.side * (3 * globe.side / 4)]
+        XCTAssertEqual(globe.pixels[globe.width * (globe.height / 4)].x, UInt16.max / 2, accuracy: 1)
+        let southern = globe.pixels[globe.width * (3 * globe.height / 4)]
         XCTAssertEqual(southern.x, 0)
         XCTAssertEqual(southern.y, UInt16.max) // Valid dry radar on the globe.
         try FileManager.default.removeItem(at: bodies.appendingPathComponent(name))

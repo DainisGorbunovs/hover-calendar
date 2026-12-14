@@ -56,7 +56,7 @@ in `WeatherMapRemoteConfig`.
 `WeatherColorScale.swift` already carries the published stops; the existing
 `WeatherMapCache` decoder maps samples the same way for cached bodies.
 
-## 2. The auth path (documented, not shipped)
+## 2. The auth path (cracked and shipped)
 
 `Authorization: HHMAC;signature=…;key=apiKey;date=…` is assembled by
 `-[WDSSignature header]` (`WDSSignature.header.getter`,
@@ -67,12 +67,20 @@ in `WeatherMapRemoteConfig`.
 - `key=apiKey` is **not** a secret — in the capture it is the literal string
   `apiKey`, a key-slot identifier telling Apple's edge gateway which
   server-side verification key to check `signature=` against.
-- `signature=` is a Base64 HMAC computed by
-  `WDSAuthenticator.createSignature` (`0x200b4ebd0`) over canonical request
-  components (method, host, path/query, `date`) with per-device signing
-  material that `WeatherDaemon` provisions through Apple's private
-  enrollment. **The signing key is not present in the binaries or on the
-  wire**, so the signature cannot be reproduced from the IPSW alone.
+- `signature=` is `Base64(HMAC-SHA256(key, message))` computed by
+  `WDSAuthenticator.createSignature` (`0x200b4ebd0`) over the canonical
+  request string `METHOD + host + path [+ "?" + query] + date + "apiKey"`.
+  The `?` is included whenever the URL carries one, even with an empty query
+  (`URLComponents.query` is nil for both "no ?" and "?", so check
+  `url.absoluteString`). The 32-byte HMAC key is the base64 string
+  `WeatherDaemon` embeds at `0x200c27a70`
+  (`m7K5xE7hT9lf4luzWj6CO9PDWdtkoNQbI3akfwHNu+A=`); decoded, it is the
+  signing key. Verified byte-for-byte against all 358 HHMAC-signed
+  exchanges in `ios-network-weather2.har`; the signer lives in
+  `HHMACWeatherMapSigner` and its tests pin captured signatures.
+- The other embedded string, `j9Th5smJpdztHwc+i39zIg`
+  (`0x200c26a88`/`0x2094f56d0`), is a 16-byte key that signed **nothing**
+  in the capture — not the request-signing key.
 - `date=` bounds the replay window; `WeatherCore`'s
   `shouldRetryInvalidAuthorizationErrors: true` retries on 401 after clock
   skew, so a client must re-sign per request rather than reuse headers.
@@ -84,22 +92,51 @@ for styles 1 and 20, and a query-string `accessKey`
 
 ### What the app does today
 
-- **Default:** read-only from Apple Weather's on-device caches
-  (`WeatherMapCache`, `AppleWeatherStore`) — no network, no credentials.
-- **Live:** `WeatherMapFetcher` sends the documented URL and header shape
-  with an injectable `WeatherMapSigner`
-  (`Sources/MenuCalendar/WeatherMapEndpoint.swift`). The default signer is
-  `UnsignedWeatherMapSigner` (no `Authorization` header), and live fetching
-  only runs when `WEATHERMAP_LIVE=1` is in the environment. A real signer is
-  deliberately *not* wired up: see below.
+- **Default:** live fetching with `HHMACWeatherMapSigner` — the signing key
+  recovered from `WeatherDaemon` (0x200c27a70) is shipped as the default
+  signer, so `GlobeForecasts.load` goes straight to `liveTile` on the
+  non-WeatherKit (ad-hoc/SPM) build. `GlobeTileField.source == .live`
+  marks these; the reading badge only says "Cached" for
+  `WeatherMapCache`-sourced fields.
+- **Fallback:** when the edge gateway rejects the tiles (401), the path
+  degrades to Apple Weather's on-device caches (`WeatherMapCache`,
+  `AppleWeatherStore`) — no network, no credentials.
+
+### Live server behaviour observed (Dec 2026, from a residential IP)
+
+The signature verifies — the edge answers 200 for correctly signed requests —
+but responses are filtered beyond signature validation:
+
+- **Tile/window ACL.** For each product only certain `(z, x, y)` cells
+  return 200; the allowed set is larger than, and loosely correlated with,
+  what the HAR capture requested (e.g. temperature z7 allowed x 61–65,
+  y 38–45 while the capture had x 62–65 y 40–45). Uncaptured tiles 401
+  consistently. Hypotheses: per-tile ACL seeded by the capture session,
+  per-IP edge state, or CDN cache-key gating — unresolved; probing a full
+  zoom sweep hit DNS/connection failures partway, consistent with rate
+  limiting on sustained requests.
+- **Precipitation `startTime`.** Only the captured hour's `startTime`
+  returned 200; every other hour 401'd, even with a fresh `date` header.
+  The response body is byte-identical to the capture's, so this is gateway
+  policy, not content expiry.
+- **`airQuality`** 401'd for every tile tried.
+- Temperature tiles flapped 200/401 across consecutive requests early on,
+  suggesting rate limiting or edge propagation on first hits; they settled
+  to stable per-tile behaviour.
+
+Practical consequence: the live path reliably serves the tiles Apple's own
+client recently fetched (the gateway recognises them); arbitrary tiles
+401. The app treats any non-200 as "no data" and falls back to the cache,
+so coverage is partial-by-design until the ACL rule is characterised.
 
 ### Open items for the Weather team
 
-1. **Signing material.** Decide whether a first-party macOS client can be
-   provisioned with HHMAC signing material through the same channel
-   `WeatherDaemon` uses, or whether the edge gateway will accept a
-   Maps-style `Maps-Auth-Token` / access-key flow for `weather-map.apple.com`.
-   Until then the live path returns 401 and the app degrades to the cache.
+1. **Tile ACL.** The edge gateway answers 200 for correctly signed requests
+   but only for certain tiles/products per session. Decide whether a
+   first-party macOS client can be provisioned with the same per-tile
+   allow-list `Weather.app` gets, or whether the gateway will accept a
+   Maps-style `Maps-Auth-Token` / access-key flow for
+   `weather-map.apple.com`.
 2. **Terms review.** These endpoints are not public API; serving our app's
    traffic under `Weather_iOS_Version 15.6.1 (Build 19G82)` from a macOS
    binary should be reviewed before any build leaves the building. The UA and

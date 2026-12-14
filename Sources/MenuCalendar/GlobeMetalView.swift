@@ -233,20 +233,20 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
         if let tiles, tiles.layer == layer {
             cachedTileMode = layer == .precipitation ? 2 : 1
             guard weatherIdentity != tiles.identity else { return }
-            let size = tiles.side
-            guard tiles.pixels.count == size * size,
+            let width = tiles.width, height = tiles.height
+            guard tiles.pixels.count == width * height,
                   let texture = resources.device.makeTexture(descriptor: .texture2DDescriptor(
-                    pixelFormat: .rg16Unorm, width: size, height: size, mipmapped: false)) else { blend = nil; return }
+                    pixelFormat: .rg16Unorm, width: width, height: height, mipmapped: false)) else { blend = nil; return }
             tiles.pixels.withUnsafeBytes { bytes in
-                texture.replace(region: MTLRegionMake2D(0, 0, size, size), mipmapLevel: 0,
-                                withBytes: bytes.baseAddress!, bytesPerRow: size * MemoryLayout<SIMD2<UInt16>>.stride)
+                texture.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0,
+                                withBytes: bytes.baseAddress!, bytesPerRow: width * MemoryLayout<SIMD2<UInt16>>.stride)
             }
             frameTextures.removeAll()
             weatherIdentity = tiles.identity
             weatherRegion = tiles.region
             weatherCoverage = .grid
             blend = (texture, texture, 0)
-            setWind(WindField(region: tiles.region, side: size, vectors: tiles.vectors),
+            setWind(WindField(region: tiles.region, width: width, height: height, vectors: tiles.vectors),
                     region: tiles.region, coverage: .grid)
             return
         }

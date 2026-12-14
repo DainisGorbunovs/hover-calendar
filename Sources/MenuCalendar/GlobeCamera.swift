@@ -1,7 +1,7 @@
 import CoreGraphics
 import Foundation
 
-struct GlobeCamera {
+struct GlobeCamera: Equatable {
     var latitude: Double
     var longitude: Double
     var zoom: Double

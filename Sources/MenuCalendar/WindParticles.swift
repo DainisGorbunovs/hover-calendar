@@ -6,7 +6,8 @@ import simd
 struct WindField {
     /// East and north components in km/h, row by row from the north-west corner.
     let vectors: [SIMD2<Float>]
-    let side: Int
+    let width: Int
+    let height: Int
     /// The region's size on the ground in km, west to east and north to south,
     /// so a particle crosses it at the same speed whichever way the wind blows.
     let extent: SIMD2<Float>
@@ -21,12 +22,13 @@ struct WindField {
             let b = SIMD2(Float(end.east), Float(end.north))
             return a + (b - a) * blend
         }
-        self.init(region: region, side: side, vectors: vectors)
+        self.init(region: region, width: side, height: side, vectors: vectors)
     }
 
-    init?(region: WeatherRegion, side: Int, vectors: [SIMD2<Float>]) {
-        guard side >= 2, vectors.count == side * side else { return nil }
-        self.side = side
+    init?(region: WeatherRegion, width: Int, height: Int, vectors: [SIMD2<Float>]) {
+        guard width >= 2, height >= 2, vectors.count == width * height else { return nil }
+        self.width = width
+        self.height = height
         self.vectors = vectors
         let kilometresPerDegree: Float = 111.32
         extent = SIMD2(Float(region.longitudeSpan) * kilometresPerDegree
@@ -37,14 +39,15 @@ struct WindField {
     /// Bilinear across the grid, matching how the globe samples the same
     /// readings on the GPU: 0 and 1 sit on the first and last samples.
     func velocity(at position: SIMD2<Float>) -> SIMD2<Float> {
-        let last = Float(side - 1)
-        let x = min(max(position.x, 0), 1) * last
-        let y = min(max(position.y, 0), 1) * last
-        let column = min(Int(x), side - 2)
-        let row = min(Int(y), side - 2)
+        let lastX = Float(width - 1)
+        let lastY = Float(height - 1)
+        let x = min(max(position.x, 0), 1) * lastX
+        let y = min(max(position.y, 0), 1) * lastY
+        let column = min(Int(x), width - 2)
+        let row = min(Int(y), height - 2)
         let across = x - Float(column)
         let down = y - Float(row)
-        func at(_ c: Int, _ r: Int) -> SIMD2<Float> { vectors[r * side + c] }
+        func at(_ c: Int, _ r: Int) -> SIMD2<Float> { vectors[r * width + c] }
         let north = at(column, row) * (1 - across) + at(column + 1, row) * across
         let south = at(column, row + 1) * (1 - across) + at(column + 1, row + 1) * across
         return north * (1 - down) + south * down

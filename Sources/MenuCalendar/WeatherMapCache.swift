@@ -84,8 +84,10 @@ enum WeatherMapCache {
                 }
             }
             guard count > 0 else { return nil }
-            let field = GlobeTileField(layer: layer, region: region, date: date, side: side,
-                                       pixels: pixels, vectors: vectors, reading: reading(layer: layer, sample: sample(cityPoint)))
+            let field = GlobeTileField(source: .cache, layer: layer, region: region, date: date,
+                                       width: side, height: side,
+                                       pixels: pixels, vectors: vectors,
+                                       reading: reading(layer: layer, sample: sample(cityPoint)))
             return (field, true)
         }
     }

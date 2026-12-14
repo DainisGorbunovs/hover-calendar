@@ -49,10 +49,20 @@ actor GlobeForecasts {
         let startTime = Date(timeIntervalSince1970:
             (Date.now.timeIntervalSince1970 / 3600).rounded(.down) * 3600)
         let zoom = region.zoom
-        let west = Int(floor((region.west + 180) / 360 * Double(1 << zoom)))
-        let east = Int(floor((region.west + region.longitudeSpan + 180) / 360 * Double(1 << zoom)))
-        let north = Int(floor((90 - region.north) / 180 * Double(1 << zoom)))
-        let south = Int(floor((90 - region.north + region.latitudeSpan) / 180 * Double(1 << zoom)))
+        let tileCount = 1 << zoom
+        // Web Mercator tile rows: y follows asinh(tan φ), not a linear
+        // latitude. MKMapPoint already applies that projection, and the
+        // capture's London tiles (z7, y 40…45) sit on it; a linear
+        // (90 − lat)/180 mapping fetches the wrong cells by tens of rows.
+        let tileSize = MKMapRect.world.width / Double(tileCount)
+        func tileRow(_ latitude: Double) -> Int {
+            let y = MKMapPoint(CLLocationCoordinate2D(latitude: latitude, longitude: 0)).y
+            return min(tileCount - 1, max(0, Int(floor(y / tileSize))))
+        }
+        let west = Int(floor((region.west + 180) / 360 * Double(tileCount)))
+        let east = Int(floor((region.west + region.longitudeSpan + 180) / 360 * Double(tileCount)))
+        let north = tileRow(min(85.05113, region.north))
+        let south = tileRow(max(-85.05113, region.north - region.latitudeSpan))
         var cells = [WeatherTileID]()
         var row = max(0, north)
         while row <= min((1 << zoom) - 1, south) {
@@ -67,7 +77,6 @@ actor GlobeForecasts {
 
         // Bounded like the remote config's maxRequestConcurrency.
         let concurrency = WeatherMapRemoteConfig.maxRequestConcurrency
-        var fetched = 0
         var tiles = [WeatherTileID: Data]()
         await withTaskGroup(of: (WeatherTileID, Data?).self) { group in
             var next = cells.startIndex
@@ -93,39 +102,50 @@ actor GlobeForecasts {
             }
             pump()
             for await (cell, data) in group {
-                if let data { tiles[cell] = data; fetched += 1 }
+                if let data { tiles[cell] = data }
                 inFlight -= 1
                 pump()
             }
         }
-        guard fetched > 0 else { return nil }
+        guard !tiles.isEmpty else { return nil }
+
         // Sample the downloaded AGR bytes into the globe's geographic texture
         // the same way WeatherMapCache does for cached bodies: grayscale
         // samples encode physical values, so map each byte straight onto the
         // colour-scale position and keep the wind components for the wind
-        // layer. Rows arrive north-up like Web Mercator tiles.
-        let side = 256
-        var pixels = [SIMD2<UInt16>](repeating: .zero, count: side * side)
-        var vectors = layer == .wind ? [SIMD2<Float>](repeating: .zero, count: side * side) : []
+        // layer. Rows arrive north-up like Web Mercator tiles, and each tile
+        // owns its own sub-rect of the texture — writing every tile into the
+        // same indices would leave whichever tile iterated last, so the
+        // heatmap would jump around between fetches.
+        let columns = cells.map(\.x).max()! - cells.map(\.x).min()! + 1
+        let rows = cells.map(\.y).max()! - cells.map(\.y).min()! + 1
+        let left = cells.map(\.x).min()!
+        let top = cells.map(\.y).min()!
+        var pixels = [SIMD2<UInt16>](repeating: .zero, count: columns * rows * 256)
+        var vectors = layer == .wind ? [SIMD2<Float>](repeating: .zero, count: columns * rows * 256) : []
         var count = 0
         var citySample: WeatherMapPatch.Pixel?
+        // The city's pixel inside the composite texture, in tile coordinates,
+        // so the badge reads the sample under the pin rather than a guess.
         let cityPoint = MKMapPoint(CLLocationCoordinate2D(latitude: city.latitude, longitude: city.longitude))
+        let cityPixelX = cityPoint.x / tileSize - Double(left) * 256
+        let cityPixelY = cityPoint.y / tileSize - Double(top) * 256
         for (cell, data) in tiles {
-            guard let image = CGImage(pngDataProviderSource: CGDataProvider(data: data as CFData)!,
+            guard cell.zoom == zoom,
+                  let image = CGImage(pngDataProviderSource: CGDataProvider(data: data as CFData)!,
                                       decode: nil, shouldInterpolate: false, intent: .defaultIntent),
-                  image.width == side, image.height == side,
+                  image.width == 256, image.height == 256,
                   image.colorSpace?.model == .monochrome,
                   let raw = image.dataProvider?.data else { continue }
             let bytes = raw as Data
             let stride = image.bytesPerRow
             let littleEndian = image.bitmapInfo.contains(.byteOrder16Little)
-            let tileRect = cell.rect
-            for row in 0..<side {
-                for column in 0..<side {
-                    let index = row * side + column
-                    let x = tileRect.minX + (Double(column) + 0.5) / Double(side) * tileRect.width
-                    let y = tileRect.minY + (Double(row) + 0.5) / Double(side) * tileRect.height
-                    let point = MKMapPoint(x: x, y: y)
+            let offsetX = (cell.x - left) * 256
+            let offsetY = (cell.y - top) * 256
+            for row in 0..<256 {
+                for column in 0..<256 {
+                    let index = (offsetY + row) * columns * 256 + offsetX + column
+                    if index >= pixels.count { continue }
                     if layer == .wind {
                         let i = row * stride + column * 2
                         let hi = bytes[i + (littleEndian ? 1 : 0)], lo = bytes[i + (littleEndian ? 0 : 1)]
@@ -139,7 +159,7 @@ actor GlobeForecasts {
                         guard byte != 255 else { continue }
                         pixels[index] = SIMD2(UInt16(Double(byte) / 254 * 65535), 65535)
                         count += 1
-                        if abs(point.x - cityPoint.x) < 1 && abs(point.y - cityPoint.y) < 1 {
+                        if abs(Double(row) - cityPixelY) < 0.5, abs(Double(column) - cityPixelX) < 0.5 {
                             citySample = .init(position: Double(byte) / 254)
                         }
                     }
@@ -155,8 +175,9 @@ actor GlobeForecasts {
             case .daylight: return ""
             }
         }
-        let field = GlobeTileField(layer: layer, region: region, date: .now, side: side,
-                                   pixels: pixels, vectors: vectors, reading: reading)
+        let field = GlobeTileField(source: .live, layer: layer, region: region, date: .now,
+                                    width: columns * 256, height: rows * 256,
+                                    pixels: pixels, vectors: vectors, reading: reading)
         return field
     }
 

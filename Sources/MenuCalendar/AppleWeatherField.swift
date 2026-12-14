@@ -272,11 +272,19 @@ struct AppleWeatherField: Sendable {
 }
 
 struct GlobeTileField: Sendable {
+    /// Where the samples came from: a live request to
+    /// `weather-map.apple.com`, or Weather's on-device CFURLCache.
+    enum Source: Sendable { case live, cache }
+
     let identity = UUID()
+    let source: Source
     let layer: GlobeLayer
     let region: WeatherRegion
     let date: Date
-    let side: Int
+    /// The sample grid's pixel extent. Live tiles composite several
+    /// `256×256` slippy cells side by side, so it is usually not square.
+    let width: Int
+    let height: Int
     let pixels: [SIMD2<UInt16>] // colour-scale position, valid-data mask
     let vectors: [SIMD2<Float>] // signed east/north km/h for the wind layer
     let reading: String?
