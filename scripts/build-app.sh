@@ -44,6 +44,8 @@ mkdir -p "$app_dir/Contents/MacOS" "$app_dir/Contents/Resources"
 install -m 755 "$bin_dir/MenuCalendar" "$app_dir/Contents/MacOS/MenuCalendar"
 cp -R "$project_dir/Sources/MenuCalendar/EarthTextures" "$app_dir/Contents/Resources/"
 install -m 644 "$project_dir/Sources/MenuCalendar/UKBankHolidays.json" "$app_dir/Contents/Resources/UKBankHolidays.json"
+install -m 644 "$project_dir/Sources/MenuCalendar/WeatherBoundaries.geojson" "$app_dir/Contents/Resources/WeatherBoundaries.geojson"
+install -m 644 "$project_dir/Sources/MenuCalendar/GlobePlaces.json" "$app_dir/Contents/Resources/GlobePlaces.json"
 cp "$project_dir/Info.plist" "$app_dir/Contents/Info.plist"
 if [ -n "$weather_profile" ]; then
     /usr/bin/plutil -replace CFBundleIdentifier -string "$bundle_identifier" "$app_dir/Contents/Info.plist"

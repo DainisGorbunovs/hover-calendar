@@ -7,6 +7,7 @@ struct GlobeMetalView: NSViewRepresentable {
     let resources: GlobeMetalRenderer.Resources
     let layer: GlobeLayer
     let weather: AppleWeatherField?
+    var tiles: GlobeTileField? = nil
     let instant: Date
 
     func makeCoordinator() -> GlobeMetalRenderer {
@@ -27,8 +28,8 @@ struct GlobeMetalView: NSViewRepresentable {
     func updateNSView(_ view: MTKView, context: Context) {
         context.coordinator.camera = camera
         context.coordinator.sun = sun
-        context.coordinator.setWeather(weather, at: instant, layer: layer)
-        let animated = layer == .wind && weather != nil && !context.environment.accessibilityReduceMotion
+        context.coordinator.setWeather(weather, at: instant, layer: layer, tiles: tiles)
+        let animated = layer == .wind && (weather != nil || tiles != nil) && !context.environment.accessibilityReduceMotion
         context.coordinator.animateWind = animated
         if view.isPaused == animated { view.isPaused = !animated }
         view.needsDisplay = true
@@ -43,6 +44,7 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
         let pipeline: MTLRenderPipelineState
         let day: MTLTexture
         let night: MTLTexture
+        let borders: MTLTexture
         let clouds: MTLTexture
         let emptyWeather: MTLTexture
         let colorRamps: MTLTexture
@@ -90,6 +92,9 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
                 let options: [MTKTextureLoader.Option: Any] = [
                     .origin: MTKTextureLoader.Origin.topLeft, .SRGB: true, .generateMipmaps: true
                 ]
+                let lines = dayURL.deletingLastPathComponent().deletingLastPathComponent()
+                    .appendingPathComponent("WeatherBoundaries.geojson")
+                borders = Self.borderTexture(device: device, queue: queue, url: lines) ?? emptyTrail
                 self.device = device
                 self.queue = queue
                 pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
@@ -106,6 +111,48 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
             }
         }
 
+        /// Rasterize the bundled geographic lines once off the main thread;
+        /// the same spherical texture coordinates keep them attached while orbiting.
+        private static func borderTexture(device: MTLDevice, queue: MTLCommandQueue, url: URL) -> MTLTexture? {
+            guard let data = try? Data(contentsOf: url),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let features = json["features"] as? [[String: Any]] else { return nil }
+            let width = 4096, height = 2048
+            guard let texture = device.makeTexture(descriptor: .texture2DDescriptor(
+                pixelFormat: .r8Unorm, width: width, height: height, mipmapped: true)),
+                  let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0),
+                  let bytes = ctx.data else { return nil }
+            ctx.setFillColor(gray: 0, alpha: 1)
+            ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            ctx.setLineWidth(1.35)
+            ctx.setLineJoin(.round)
+            for feature in features {
+                guard let geometry = feature["geometry"] as? [String: Any],
+                      let lines = geometry["coordinates"] as? [[[Double]]] else { continue }
+                ctx.setStrokeColor(gray: feature["id"] as? String == "coastline" ? 1 : 0.72, alpha: 1)
+                for line in lines {
+                    var previous: Double?
+                    for xy in line where xy.count >= 2 {
+                        let point = CGPoint(x: (xy[0] + 180) / 360 * Double(width),
+                                            y: (xy[1] + 90) / 180 * Double(height))
+                        if let previous, abs(xy[0] - previous) < 180 { ctx.addLine(to: point) }
+                        else { ctx.move(to: point) }
+                        previous = xy[0]
+                    }
+                }
+                ctx.strokePath()
+            }
+            texture.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0,
+                            withBytes: bytes, bytesPerRow: width)
+            if let command = queue.makeCommandBuffer(), let blit = command.makeBlitCommandEncoder() {
+                blit.generateMipmaps(for: texture)
+                blit.endEncoding()
+                command.commit()
+            }
+            return texture
+        }
+
         /// One row of colour per weather layer, indexed by `GlobeLayer.rawValue`.
         ///
         /// Each row resamples that layer's ramp across the same value range the
@@ -113,18 +160,19 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
         /// straight into a colour with a single lookup.
         private static func makeColorRamps(device: MTLDevice) -> MTLTexture? {
             let width = 256
-            let rows = GlobeLayer.allCases.count
+            let rows = GlobeLayer.allCases.count + 1
             let descriptor = MTLTextureDescriptor.texture2DDescriptor(
                 pixelFormat: .rgba8Unorm_srgb, width: width, height: rows, mipmapped: false)
             guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
 
             var pixels = [UInt8](repeating: 0, count: width * rows * 4)
-            for layer in GlobeLayer.allCases {
-                guard let stops = layer.colorStops else { continue }
+            for row in 1..<rows {
+                let layer = GlobeLayer(rawValue: row)
+                let stops = layer?.colorStops ?? WeatherColorScale.precipitationRadar
                 for column in 0..<width {
                     let position = Double(column) / Double(width - 1)
-                    let color = WeatherColorScale.color(in: stops, at: layer.value(at: position))
-                    let offset = (layer.rawValue * width + column) * 4
+                    let color = WeatherColorScale.color(in: stops, at: layer?.value(at: position) ?? (5 + 50 * position))
+                    let offset = (row * width + column) * 4
                     pixels[offset] = UInt8((color.r * 255).rounded())
                     pixels[offset + 1] = UInt8((color.g * 255).rounded())
                     pixels[offset + 2] = UInt8((color.b * 255).rounded())
@@ -146,6 +194,7 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
     var animateWind = false
     private let resources: Resources
     private var weatherLayer = GlobeLayer.daylight
+    private var cachedTileMode: Float = 0
     private var weatherRegion: WeatherRegion?
     private var weatherCoverage = AppleWeatherField.Coverage.grid
     /// Which fetch the uploaded hours came from.
@@ -178,8 +227,29 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
         self.resources = resources
     }
 
-    func setWeather(_ field: AppleWeatherField?, at instant: Date, layer: GlobeLayer) {
+    func setWeather(_ field: AppleWeatherField?, at instant: Date, layer: GlobeLayer, tiles: GlobeTileField? = nil) {
         weatherLayer = layer
+        cachedTileMode = 0
+        if let tiles, tiles.layer == layer {
+            cachedTileMode = layer == .precipitation ? 2 : 1
+            guard weatherIdentity != tiles.identity else { return }
+            let size = tiles.side
+            guard tiles.pixels.count == size * size,
+                  let texture = resources.device.makeTexture(descriptor: .texture2DDescriptor(
+                    pixelFormat: .rg16Unorm, width: size, height: size, mipmapped: false)) else { blend = nil; return }
+            tiles.pixels.withUnsafeBytes { bytes in
+                texture.replace(region: MTLRegionMake2D(0, 0, size, size), mipmapLevel: 0,
+                                withBytes: bytes.baseAddress!, bytesPerRow: size * MemoryLayout<SIMD2<UInt16>>.stride)
+            }
+            frameTextures.removeAll()
+            weatherIdentity = tiles.identity
+            weatherRegion = tiles.region
+            weatherCoverage = .grid
+            blend = (texture, texture, 0)
+            setWind(WindField(region: tiles.region, side: size, vectors: tiles.vectors),
+                    region: tiles.region, coverage: .grid)
+            return
+        }
         guard let field, layer != .daylight, let bracket = field.bracket(at: instant) else {
             blend = nil
             frameTextures.removeAll()
@@ -202,18 +272,17 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
         }
         blend = (earlier, later, Float(bracket.progress))
 
-        guard layer == .wind,
-              let wind = WindField(region: field.region, earlier: bracket.earlier,
-                                   later: bracket.later, progress: bracket.progress)
-        else {
-            windField = nil
-            particleField = nil
-            return
-        }
+        let wind = layer == .wind ? WindField(region: field.region, earlier: bracket.earlier,
+                                              later: bracket.later, progress: bracket.progress) : nil
+        setWind(wind, region: field.region, coverage: field.coverage)
+    }
+
+    private func setWind(_ wind: WindField?, region: WeatherRegion, coverage: AppleWeatherField.Coverage) {
         windField = wind
-        if particleField?.region != field.region || particleField?.coverage != field.coverage {
-            particles?.warmUp(through: wind)
-            particleField = (field.region, field.coverage)
+        guard let wind else { particleField = nil; return }
+        if particleField?.region != region || particleField?.coverage != coverage {
+            particles?.warmUp(through: wind, steps: 12)
+            particleField = (region, coverage)
             lastParticleStep = nil
         }
     }
@@ -245,7 +314,7 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
               let pass = view.currentRenderPassDescriptor,
               let buffer = resources.queue.makeCommandBuffer() else { return }
 
-        let drawnLayer = blend == nil ? GlobeLayer.daylight : weatherLayer
+        let drawnLayer = weatherLayer
 
         // Move the wind particles on before the globe samples their trails.
         // With motion reduced they hold still, showing the trails they were
@@ -281,11 +350,11 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
             sun: [cos(solarLat) * cos(solarLon), cos(solarLat) * sin(solarLon), sin(solarLat), 0],
             viewport: [Float(view.drawableSize.width) / diameter, Float(view.drawableSize.height) / diameter, .pi * diameter, 0],
             weatherRegion: weatherBounds,
-            weatherState: [Float(drawnLayer.rawValue), 0,
-                           Float(drawnLayer.overlayOpacity), Float(GlobeLayer.allCases.count)],
+            weatherState: [Float(drawnLayer.rawValue), cachedTileMode,
+                           Float(drawnLayer.overlayOpacity), Float(GlobeLayer.allCases.count + 1)],
             weatherScale: [Float(GlobeLayer.wind.domain.upperBound),
                            Float(WeatherSample.windComponentLimit), blend?.progress ?? 0,
-                           weatherCoverage == .point ? 1 : 0]
+                           blend == nil ? -1 : (weatherCoverage == .point ? 1 : 0)]
         )
 
         encoder.setRenderPipelineState(resources.pipeline)
@@ -297,6 +366,7 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
         encoder.setFragmentTexture(resources.colorRamps, index: 4)
         encoder.setFragmentTexture(blend?.later ?? resources.emptyWeather, index: 5)
         encoder.setFragmentTexture(trail, index: 6)
+        encoder.setFragmentTexture(resources.borders, index: 7)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
         buffer.present(drawable)
@@ -365,7 +435,8 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
 
     float4 weatherColor(float2 earth, constant Uniforms& globe, texture2d<float> weather,
                         texture2d<float> ramps, texture2d<float> weatherLater,
-                        texture2d<float> trails) {
+                        texture2d<float> trails, thread float& available) {
+        available = 0.0;
         float latitude = 90.0 - earth.y * 180.0;
         float longitude = earth.x * 360.0 - 180.0;
         float offset = fmod(longitude - globe.weatherRegion.y + 360.0, 360.0);
@@ -381,7 +452,8 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
         float4 reading = mix(weather.sample(field, grid),
                              weatherLater.sample(field, grid),
                              globe.weatherScale.z);
-        float coverage = smoothstep(0.0, 0.06, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)));
+        available = globe.weatherState.y > 0.5 ? reading.g : 1.0;
+        float coverage = available;
         // One place's forecast is drawn as a halo around it, fading well
         // before the region's edge, rather than as though it held across the
         // whole region. The region is close to square on the ground, so a
@@ -394,7 +466,8 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
         // One row of the ramp texture per layer; sRGB sampling returns linear colour.
         constexpr sampler ramp(address::clamp_to_edge, filter::linear);
         float layer = globe.weatherState.x;
-        float row = (layer + 0.5) / max(globe.weatherState.w, 1.0);
+        float rampIndex = globe.weatherState.y > 1.5 ? globe.weatherState.w - 1.0 : layer;
+        float row = (rampIndex + 0.5) / max(globe.weatherState.w, 1.0);
 
         float position;
         float streak = 0.0;
@@ -412,6 +485,9 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
             position = layer == 1.0 ? reading.r : reading.g;
         }
 
+        if (globe.weatherState.y > 0.5) {
+            position = reading.r / max(available, 0.0001);
+        }
         float4 swatch = ramps.sample(ramp, float2(position, row));
         float3 color = mix(swatch.rgb, float3(0.63, 0.91, 1.0), streak);
         float opacity = min(1.0, swatch.a * globe.weatherState.z * (1.0 + 0.5 * streak));
@@ -426,7 +502,8 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
                                   texture2d<float> weather [[texture(3)]],
                                   texture2d<float> ramps [[texture(4)]],
                                   texture2d<float> weatherLater [[texture(5)]],
-                                  texture2d<float> trails [[texture(6)]]) {
+                                  texture2d<float> trails [[texture(6)]],
+                                  texture2d<float> borders [[texture(7)]]) {
         constexpr sampler imagery(s_address::repeat, t_address::clamp_to_edge,
                                    min_filter::linear, mag_filter::linear, mip_filter::linear);
         const float cloudRadius = 1.009;
@@ -492,8 +569,19 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
         float edge = 1.0 - smoothstep(cloudRadius - edgeWidth, cloudRadius + edgeWidth, distance);
         scene = mix(scene, cloudColor, coverage * edge);
         if (globe.weatherState.x > 0.0 && distance < 1.0) {
-            float4 weatherLayer = weatherColor(uv, globe, weather, ramps, weatherLater, trails);
-            scene = mix(scene, weatherLayer.rgb, weatherLayer.a * silhouette);
+            float available = 0.0;
+            float4 weatherLayer = float4(0.0);
+            if (globe.weatherScale.w >= 0.0) {
+                weatherLayer = weatherColor(uv, globe, weather, ramps, weatherLater, trails, available);
+            }
+            // Keep the solar terminator visible underneath each forecast layer.
+            float solarLight = mix(0.36, 1.0, daylight);
+            scene = mix(scene, weatherLayer.rgb * solarLight, weatherLayer.a * silhouette);
+            float hatch = 1.0 - smoothstep(0.5, 1.5, fmod(input.position.x + input.position.y, 16.0));
+            scene = mix(scene, float3(0.46), 0.045 * hatch * (1.0 - available) * silhouette);
+            float borderLevel = max(0.0, log2(float(borders.get_width()) * footprint));
+            float outline = borders.sample(imagery, uv, level(borderLevel)).r;
+            scene = mix(scene, float3(0.78), outline * 0.72 * silhouette);
         }
         return float4(scene, 1.0);
     }

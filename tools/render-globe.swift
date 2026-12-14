@@ -32,7 +32,9 @@ enum RenderGlobe {
             exit(1)
         }
 
-        let home = WorldClockLocation.localOrDefault ?? WorldClockLocation.locations[0]
+        let requestedCity = ProcessInfo.processInfo.environment["GLOBE_PREVIEW_CITY"]
+        let home = WorldClockLocation.locations.first { $0.name == requestedCity }
+            ?? WorldClockLocation.localOrDefault ?? WorldClockLocation.locations[0]
         let region = WeatherRegion(around: home)
         let base = Date(timeIntervalSince1970: 1_800_043_200)
 
@@ -100,11 +102,11 @@ enum RenderGlobe {
         }
 
         func render(_ name: String, camera: GlobeCamera, layer: GlobeLayer, at instant: Date,
-                    from source: AppleWeatherField? = nil) {
+                    from source: AppleWeatherField? = nil, tiles: GlobeTileField? = nil) {
             renderer.camera = camera
             renderer.sun = SolarPosition(at: instant)
             renderer.animateWind = layer == .wind
-            renderer.setWeather(layer == .daylight ? nil : source ?? field, at: instant, layer: layer)
+            renderer.setWeather(layer == .daylight ? nil : source ?? field, at: instant, layer: layer, tiles: tiles)
             guard let drawable = view.currentDrawable else {
                 FileHandle.standardError.write(Data("no drawable offscreen\n".utf8))
                 exit(2)
@@ -133,6 +135,20 @@ enum RenderGlobe {
             }
         }
 
+        let replayTime = ProcessInfo.processInfo.environment["GLOBE_PREVIEW_TIME"].flatMap {
+            ISO8601DateFormatter().date(from: $0)
+        }
+        for layer in [GlobeLayer.temperature, .wind, .precipitation] {
+            let camera = GlobeCamera(latitude: home.latitude, longitude: home.longitude, zoom: 1.12)
+            let started = Date.now
+            let validAt = replayTime ?? started
+            if let native = WeatherMapCache.globe(layer: layer, city: home, region: WeatherRegion(camera: camera), at: validAt) {
+                let elapsed = Int(Date.now.timeIntervalSince(started) * 1000)
+                render("native-\(layer.title).png", camera: camera, layer: layer, at: validAt, tiles: native)
+                print("\(home.name) \(layer.title): \(native.reading ?? "no pin reading"), cached tiles prepared in \(elapsed) ms")
+            }
+        }
+
         // The same layers from Apple's live forecast, for the first world-clock
         // city Weather tracks on this Mac, drawn the way the popup draws it.
         let now = Date.now
@@ -152,24 +168,6 @@ enum RenderGlobe {
         if let reading = live.center(at: now) {
             print(String(format: "live: %@ %.1f °C, %.2f mm/h, wind %.0f km/h", city.name,
                          reading.temperature, reading.precipitation, hypot(reading.east, reading.north)))
-        }
-
-        // And the full grid for the same region, through the user's shortcut,
-        // if it has been added.
-        do {
-            let frames = AppleWeatherService.frames(from: try await ShortcutWeather.forecasts(for: live.region))
-            let grid = AppleWeatherField(region: live.region, frames: frames, attribution: nil)
-            for layer in [GlobeLayer.temperature, .precipitation, .wind] {
-                let name = layer.title.replacingOccurrences(of: " ", with: "")
-                render("live-grid-\(name).png", camera: liveCamera, layer: layer, at: now, from: grid)
-            }
-            if let first = frames.first {
-                let temperatures = first.samples.map(\.temperature)
-                print(String(format: "live grid: %d hours, %.1f…%.1f °C across the region",
-                             frames.count, temperatures.min() ?? .nan, temperatures.max() ?? .nan))
-            }
-        } catch {
-            print("no live grid (\(error)); add the Menu Calendar Weather shortcut to draw one")
         }
     }
 }

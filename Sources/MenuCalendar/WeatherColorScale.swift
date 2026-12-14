@@ -56,7 +56,7 @@ enum WeatherColorScale {
     ]
 
     /// dBZ reflectivity. Apple's precipitation radar scale, 8 stops over
-    /// 5.0…55.0 dBZ. Kept for reference; the globe renders the forecast scale.
+    /// 5.0…55.0 dBZ. Used for native radar tiles.
     static let precipitationRadar: [Stop] = [
         Stop(value: 5.0, r: 90, g: 200, b: 250, a: 0),
         Stop(value: 5.1, r: 90, g: 200, b: 250, a: 25),

@@ -12,9 +12,11 @@ mkdir -p "$build_dir"
 swiftc -O \
     "$sources/WeatherColorScale.swift" \
     "$sources/AppleWeatherField.swift" \
+    "$sources/WeatherMapViewport.swift" \
+    "$sources/WeatherMapOverlay.swift" \
+    "$sources/WeatherMapCache.swift" \
     "$sources/AppleWeatherStore.swift" \
     "$sources/WindParticles.swift" \
-    "$sources/ShortcutWeather.swift" \
     "$sources/WorldClockLocation.swift" \
     "$sources/SolarPosition.swift" \
     "$sources/GlobeCamera.swift" \

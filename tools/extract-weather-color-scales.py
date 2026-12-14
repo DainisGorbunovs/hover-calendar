@@ -212,7 +212,7 @@ enum WeatherColorScale {{
     ]
 
     /// dBZ reflectivity. Apple's precipitation radar scale, {radar_count} stops over
-    /// {radar_min}…{radar_max} dBZ. Kept for reference; the globe renders the forecast scale.
+    /// {radar_min}…{radar_max} dBZ. Used for native radar tiles.
     static let precipitationRadar: [Stop] = [
 {radar}
     ]

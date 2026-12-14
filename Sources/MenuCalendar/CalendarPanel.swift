@@ -58,6 +58,10 @@ final class CalendarPanel: NSPanel {
     }
 
     override func sendEvent(_ event: NSEvent) {
+        if [.scrollWheel, .magnify, .endGesture].contains(event.type), input.overWeatherMap(at: event.locationInWindow) {
+            super.sendEvent(event)
+            return
+        }
         if input.send(event) { return }
         if event.type == .keyDown,
            event.modifierFlags.contains(.command),

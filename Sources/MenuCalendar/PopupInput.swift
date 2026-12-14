@@ -81,6 +81,13 @@ final class PopupInput {
     enum ScrollSurface { case calendar, globe }
 
     weak var panel: NSPanel?
+    weak var weatherViewport: NSView?
+
+    func overWeatherMap(at point: NSPoint) -> Bool {
+        guard let view = weatherViewport, view.window === panel else { return false }
+        return view.bounds.contains(view.convert(point, from: nil))
+    }
+
     weak var viewport: NSView?
     weak var calendarViewport: NSView?
     let calendarPinches = PassthroughSubject<PopupPinch, Never>()
@@ -117,7 +124,8 @@ final class PopupInput {
             if overGestureSurface { leaveCanvas() }
             return
         }
-        let hovered = scrollSurface(at: panel.convertPoint(fromScreen: screenPoint)) != nil
+        let point = panel.convertPoint(fromScreen: screenPoint)
+        let hovered = scrollSurface(at: point) != nil || overWeatherMap(at: point)
         guard hovered != overGestureSurface else { return }
         if hovered {
             overGestureSurface = true

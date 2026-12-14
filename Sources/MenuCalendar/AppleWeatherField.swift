@@ -8,6 +8,15 @@ enum GlobeLayer: Int, CaseIterable, Identifiable {
 
     var id: Int { rawValue }
 
+    var symbol: String {
+        switch self {
+        case .daylight: "globe"
+        case .temperature: "thermometer.medium"
+        case .wind: "wind"
+        case .precipitation: "cloud.rain.fill"
+        }
+    }
+
     var title: String {
         switch self {
         case .daylight: "Daylight Globe"
@@ -96,6 +105,8 @@ extension GlobeLayer {
 struct GlobeMenu {
     let reset: (() -> Void)?
     let layer: GlobeLayer
+    var regionalMap = false
+    var toggleMap: (() -> Void)?
     let selectLayer: ((GlobeLayer) -> Void)?
 }
 
@@ -110,8 +121,23 @@ struct WeatherRegion: Hashable, Sendable {
         longitude = (city.longitude * 4).rounded() / 4
     }
 
-    var latitudeSpan: Double { 10.1 }
-    var longitudeSpan: Double { min(64, 1.25 * latitudeSpan / max(0.15, cos(latitude * .pi / 180))) }
+    private var globeSpan: Double?
+    var latitudeSpan: Double { globeSpan ?? 10.1 }
+    var longitudeSpan: Double {
+        if globeSpan == 180 { return 360 }
+        return min(globeSpan == nil ? 64 : 360, (globeSpan == nil ? 1.25 : 1.4) * latitudeSpan / max(0.15, cos(latitude * .pi / 180)))
+    }
+
+    init(camera: GlobeCamera) {
+        // Pad and snap the footprint so a small drag reuses the same forecast.
+        let degrees = 2 * asin(min(1, 0.5 / (0.46 * camera.zoom))) * 180 / Double.pi
+        let span = min(180.0, pow(2, ceil(log2(max(8, degrees * 1.15)))))
+        globeSpan = span
+        let step = span / 8
+        latitude = min(90 - span / 2, max(-90 + span / 2, (camera.latitude / step).rounded() * step))
+        let lon = (camera.longitude / step).rounded() * step
+        longitude = atan2(sin(lon * .pi / 180), cos(lon * .pi / 180)) * 180 / .pi
+    }
     var north: Double { latitude + latitudeSpan / 2 }
     var west: Double { longitude - longitudeSpan / 2 }
 
@@ -208,6 +234,43 @@ struct AppleWeatherField: Sendable {
                              east: blend(earlier.east, later.east),
                              north: blend(earlier.north, later.north))
     }
+
+    /// Bilinear reading at the city pin, which can lie away from the center
+    /// of a camera-aligned forecast grid.
+    func sample(at city: WorldClockLocation, instant: Date) -> WeatherSample? {
+        guard let hours = bracket(at: instant) else { return nil }
+        let dx = (city.longitude - region.west + 720).truncatingRemainder(dividingBy: 360)
+        let u = dx / region.longitudeSpan, v = (region.north - city.latitude) / region.latitudeSpan
+        guard (0...1).contains(u), (0...1).contains(v) else { return nil }
+        let side = WeatherRegion.side
+        let x = u * Double(side - 1), y = v * Double(side - 1)
+        let i = min(side - 2, Int(x)), j = min(side - 2, Int(y))
+        func at(_ frame: WeatherFrame) -> SIMD4<Double> {
+            func point(_ col: Int, _ row: Int) -> SIMD4<Double> {
+                let s = frame.samples[row * side + col]
+                return SIMD4(s.temperature, s.precipitation, s.east, s.north)
+            }
+            let a = x - Double(i), b = y - Double(j)
+            let upper = point(i,j) * (1-a) + point(i+1,j) * a
+            let lower = point(i,j+1) * (1-a) + point(i+1,j+1) * a
+            return upper * (1-b) + lower * b
+        }
+        guard hours.earlier.samples.count == side*side, hours.later.samples.count == side*side else { return nil }
+        let s = at(hours.earlier) * (1-hours.progress) + at(hours.later) * hours.progress
+        return WeatherSample(temperature: s.x, precipitation: s.y, east: s.z, north: s.w)
+    }
+
+}
+
+struct GlobeTileField: Sendable {
+    let identity = UUID()
+    let layer: GlobeLayer
+    let region: WeatherRegion
+    let date: Date
+    let side: Int
+    let pixels: [SIMD2<UInt16>] // colour-scale position, valid-data mask
+    let vectors: [SIMD2<Float>] // signed east/north km/h for the wind layer
+    let reading: String?
 }
 
 actor AppleWeatherService {
@@ -220,179 +283,69 @@ actor AppleWeatherService {
 
     enum Problem: Error {
         case invalidReading
-        /// No grid could be had, and Weather does not track a place here.
+        /// Without WeatherKit, a city only has weather if Weather tracks it.
         case placeNotTracked
-        /// The shortcut is installed but its run failed, and Weather does not
-        /// track a place here either.
-        case shortcutFailed
-        /// The installed shortcut predates the answer format this build reads.
-        case shortcutOutdated
     }
 
-    private struct Fetched {
-        let field: AppleWeatherField
-        let lifetime: TimeInterval
-    }
-
-    private enum ShortcutOutcome {
-        case grid(AppleWeatherField)
-        case missing, outdated, failed
-        /// A newer region was asked for before this run could start.
-        case superseded
-    }
-
-    private var cache: [WeatherRegion: (fetched: Fetched, at: Date)] = [:]
-    private var requests: [WeatherRegion: Task<Fetched, Error>] = [:]
+    private var cache: [WeatherRegion: (field: AppleWeatherField, fetched: Date, lifetime: TimeInterval)] = [:]
+    private var requests: [WeatherRegion: Task<AppleWeatherField, Error>] = [:]
     private var attribution: WeatherAttribution?
+    private struct CityKey: Hashable { let latitude: Double; let longitude: Double }
+    private var cityCache: [CityKey: (WeatherSample, Date)] = [:]
+    private var cityRequests: [CityKey: Task<WeatherSample, Error>] = [:]
 
-    /// The latest grid for each region, kept past its cache lifetime so a
-    /// failed refresh can fall back on it while its hours still lie ahead.
-    private var lastGrid: [WeatherRegion: AppleWeatherField] = [:]
-    /// When the shortcut was last found missing, outdated or failing. Each
-    /// costs a process to rediscover, so wait a while before asking again.
-    private var shortcutMissingSince: Date?
-    private var shortcutOutdatedSince: Date?
-    private var shortcutFailedSince: Date?
-    /// The run in progress, so Shortcuts is only ever asked one grid at a time.
-    private var shortcutQueue: Task<Void, Never>?
-    /// The region most recently asked for. A queued run for any other region
-    /// is skipped when its turn comes, because the user has moved on.
-    private var latestShortcutRegion: WeatherRegion?
-    private var latestShortcutRequest = Date.distantPast
-    /// The region the shortcut is fetching right now, if any.
-    private var runningShortcutRegion: WeatherRegion?
+    func cityReading(for city: WorldClockLocation) async throws -> WeatherSample {
+        guard Self.entitled else { throw Problem.invalidReading }
+        let key = CityKey(latitude: city.latitude, longitude: city.longitude)
+        cityCache = cityCache.filter { Date.now.timeIntervalSince($0.value.1) < 600 }
+        if let entry = cityCache[key] { return entry.0 }
+        if let request = cityRequests[key] { return try await request.value }
+        let request = Task {
+            let place = CLLocation(latitude: city.latitude, longitude: city.longitude)
+            let (current, hourly) = try await WeatherService.shared.weather(for: place, including: .current, .hourly)
+            let speed = current.wind.speed.converted(to: .kilometersPerHour).value
+            let bearing = current.wind.direction.converted(to: .radians).value
+            guard let hour = hourly.first(where: { $0.date <= .now && $0.date.addingTimeInterval(3600) > .now })
+            else { throw Problem.invalidReading }
+            return WeatherSample(temperature: current.temperature.converted(to: .celsius).value,
+                                 precipitation: hour.precipitationAmount.converted(to: .millimeters).value,
+                                 east: -sin(bearing) * speed, north: -cos(bearing) * speed)
+        }
+        cityRequests[key] = request
+        defer { cityRequests[key] = nil }
+        let sample = try await request.value
+        cityCache[key] = (sample, .now)
+        return sample
+    }
 
     /// A fetch stays useful for far longer than it used to: it brings back
     /// hours of forecast, and the globe reads the current moment out of it
     /// rather than redrawing a snapshot. Holding it an hour keeps the display
-    /// current while asking for a quarter as much.
+    /// current while asking WeatherKit for a quarter as much.
     private static let cacheLifetime = 60.0 * 60
 
     /// Reading the store costs nothing but a local query, and weatherd keeps
-    /// revising it, so look again far sooner. A grid from the shortcut, once it
-    /// has been added, replaces it within this long.
+    /// revising it, so look again far sooner.
     private static let storeLifetime = 10.0 * 60
-    private static let shortcutRecheck = 5.0 * 60
-    private static let shortcutBackoff = 3.0 * 60
-    /// How long a region must stay wanted before its run starts.
-    private static let shortcutSettle = 0.6
 
-    /// The best forecast this build can get for the region: WeatherKit's grid
-    /// when signed for it; otherwise the shortcut's grid, if the user added it;
-    /// otherwise Weather's forecast for a place it tracks there, as a halo.
     func field(for region: WeatherRegion) async throws -> AppleWeatherField {
-        if let cached = cachedField(for: region) { return cached }
-        if let running = requests[region] { return try await running.value.field }
+        let now = Date.now
+        cache = cache.filter { now.timeIntervalSince($0.value.fetched) < $0.value.lifetime }
+        if let existing = cache[region] { return existing.field }
 
-        let running = Task { try await best(for: region) }
+        guard Self.entitled else {
+            let field = try Self.storedField(for: region)
+            cache[region] = (field, .now, Self.storeLifetime)
+            return field
+        }
+        if let running = requests[region] { return try await running.value }
+
+        let running = Task { try await fetch(region) }
         requests[region] = running
         defer { requests[region] = nil }
-        let fetched = try await running.value
-        cache[region] = (fetched, .now)
-        return fetched.field
-    }
-
-    /// What is already to hand for the region, without fetching anything.
-    func cachedField(for region: WeatherRegion) -> AppleWeatherField? {
-        let now = Date.now
-        cache = cache.filter { now.timeIntervalSince($0.value.at) < $0.value.fetched.lifetime }
-        return cache[region]?.fetched.field
-    }
-
-    private func best(for region: WeatherRegion) async throws -> Fetched {
-        if Self.entitled {
-            return Fetched(field: try await fetch(region), lifetime: Self.cacheLifetime)
-        }
-        let outcome = await shortcutField(for: region)
-        switch outcome {
-        case .grid(let grid):
-            lastGrid[region] = grid
-            return Fetched(field: grid, lifetime: Self.cacheLifetime)
-        case .superseded:
-            throw CancellationError()
-        case .missing, .outdated, .failed:
-            break
-        }
-        // Keep showing an earlier grid while it still has hours to come,
-        // rather than falling back to a single point.
-        if let grid = lastGrid[region], let last = grid.frames.last, last.date > .now {
-            return Fetched(field: grid, lifetime: Self.storeLifetime)
-        }
-        do {
-            return Fetched(field: try Self.storedField(for: region), lifetime: Self.storeLifetime)
-        } catch {
-            switch outcome {
-            case .outdated: throw Problem.shortcutOutdated
-            case .failed: throw Problem.shortcutFailed
-            default: throw Problem.placeNotTracked
-            }
-        }
-    }
-
-    private static func recent(_ date: Date?, within interval: TimeInterval) -> Bool {
-        date.map { Date.now.timeIntervalSince($0) < interval } ?? false
-    }
-
-    /// Whether a queued run should still start: its region is still the one
-    /// wanted, and nothing learnt while it waited rules the shortcut out.
-    private func shouldStartShortcut(for region: WeatherRegion) -> Bool {
-        latestShortcutRegion == region
-            && !Self.recent(shortcutMissingSince, within: Self.shortcutRecheck)
-            && !Self.recent(shortcutOutdatedSince, within: Self.shortcutRecheck)
-    }
-
-    /// The region's grid from the user's shortcut, or why there is none.
-    private func shortcutField(for region: WeatherRegion) async -> ShortcutOutcome {
-        if Self.recent(shortcutMissingSince, within: Self.shortcutRecheck) { return .missing }
-        if Self.recent(shortcutOutdatedSince, within: Self.shortcutRecheck) { return .outdated }
-        if Self.recent(shortcutFailedSince, within: Self.shortcutBackoff) { return .failed }
-
-        latestShortcutRegion = region
-        latestShortcutRequest = .now
-        // A run for a region the user has left would only make this one wait.
-        if let running = runningShortcutRegion, running != region {
-            ShortcutWeather.supersedeRunning()
-        }
-        let previous = shortcutQueue
-        let run = Task { () throws -> [[Date: WeatherSample]] in
-            await previous?.value
-            // Start only once the user has settled on the region: passing over
-            // cities on the way to another should not spawn a run for each.
-            guard self.shouldStartShortcut(for: region) else { throw CancellationError() }
-            let unsettled = Self.shortcutSettle - Date.now.timeIntervalSince(self.latestShortcutRequest)
-            if unsettled > 0 { try await Task.sleep(nanoseconds: UInt64(unsettled * 1_000_000_000)) }
-            guard self.shouldStartShortcut(for: region) else { throw CancellationError() }
-            self.runningShortcutRegion = region
-            defer { self.runningShortcutRegion = nil }
-            return try await ShortcutWeather.forecasts(for: region)
-        }
-        shortcutQueue = Task { _ = try? await run.value }
-
-        do {
-            let frames = Self.frames(from: try await run.value)
-            shortcutMissingSince = nil
-            shortcutOutdatedSince = nil
-            guard !frames.isEmpty else {
-                shortcutFailedSince = .now
-                return .failed
-            }
-            shortcutFailedSince = nil
-            return .grid(AppleWeatherField(region: region, frames: frames, attribution: nil))
-        } catch is CancellationError {
-            return Self.recent(shortcutMissingSince, within: Self.shortcutRecheck) ? .missing
-                : Self.recent(shortcutOutdatedSince, within: Self.shortcutRecheck) ? .outdated : .superseded
-        } catch ShortcutWeather.Failure.notInstalled {
-            shortcutMissingSince = .now
-            return .missing
-        } catch ShortcutWeather.Failure.outdated {
-            shortcutOutdatedSince = .now
-            return .outdated
-        } catch {
-            shortcutFailedSince = .now
-            // The kind of failure only: Shortcuts' own message can name places.
-            NSLog("Menu Calendar weather shortcut failed: %@", ShortcutWeather.describe(error))
-            return .failed
-        }
+        let field = try await running.value
+        cache[region] = (field, .now, Self.cacheLifetime)
+        return field
     }
 
     /// Apple's forecast for the tracked place at the middle of the region,
@@ -417,71 +370,56 @@ actor AppleWeatherService {
     }
 
     private func fetch(_ region: WeatherRegion) async throws -> AppleWeatherField {
-        let service = WeatherService.shared
-        let mark: WeatherAttribution
-        if let attribution {
-            mark = attribution
-        } else {
-            mark = try await service.attribution
-            attribution = mark
-        }
-
-        // One hourly forecast per grid point, which is a single request each,
-        // the same cost as asking for the current conditions alone.
-        var grid: [[Date: WeatherSample]] = []
-        for row in 0..<WeatherRegion.side {
-            let columns = try await withThrowingTaskGroup(of: (Int, [Date: WeatherSample]).self) { group in
-                for column in 0..<WeatherRegion.side {
-                    let coordinate = region.coordinate(row: row, column: column)
-                    group.addTask {
-                        let place = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
-                        let forecast = try await service.weather(for: place, including: .hourly)
-                        var hours: [Date: WeatherSample] = [:]
-                        for hour in forecast {
-                            let speed = hour.wind.speed.converted(to: .kilometersPerHour).value
-                            let direction = hour.wind.direction.converted(to: .radians).value
-                            // An hour's accumulation in millimetres is an
-                            // intensity in mm/h, which is what the scale wants.
-                            let amount = hour.precipitationAmount.converted(to: .millimeters).value
-                            let temperature = hour.temperature.converted(to: .celsius).value
-                            guard temperature.isFinite, amount.isFinite, speed.isFinite, direction.isFinite
-                            else { continue }
-                            hours[hour.date] = WeatherSample(
-                                temperature: temperature,
-                                precipitation: max(0, amount),
-                                east: -sin(direction) * speed,
-                                north: -cos(direction) * speed
-                            )
-                        }
-                        return (column, hours)
+        async let mark = serviceAttribution()
+        let side = WeatherRegion.side
+        let count = side * side
+        let grid = try await withThrowingTaskGroup(of: (Int, [Date: WeatherSample]).self) { group in
+            func schedule(_ index: Int) {
+                let coordinate = region.coordinate(row: index / side, column: index % side)
+                group.addTask {
+                    let place = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
+                    let forecast = try await WeatherService.shared.weather(for: place, including: .hourly)
+                    let start = Date.now.addingTimeInterval(-3600)
+                    var hours: [Date: WeatherSample] = [:]
+                    for hour in forecast where hour.date >= start {
+                        let speed = hour.wind.speed.converted(to: .kilometersPerHour).value
+                        let bearing = hour.wind.direction.converted(to: .radians).value
+                        let amount = hour.precipitationAmount.converted(to: .millimeters).value
+                        let temp = hour.temperature.converted(to: .celsius).value
+                        guard speed.isFinite, bearing.isFinite, amount.isFinite, temp.isFinite else { continue }
+                        hours[hour.date] = WeatherSample(temperature: temp, precipitation: max(0, amount),
+                                                         east: -sin(bearing) * speed, north: -cos(bearing) * speed)
+                        if hours.count == AppleWeatherField.frameLimit + 1 { break }
                     }
+                    return (index, hours)
                 }
-                var values: [(Int, [Date: WeatherSample])] = []
-                for try await result in group { values.append(result) }
-                return values.sorted { $0.0 < $1.0 }
             }
-            grid.append(contentsOf: columns.map { $0.1 })
+            var grid = Array(repeating: [Date: WeatherSample](), count: count)
+            let concurrent = min(6, count)
+            for index in 0..<concurrent { schedule(index) }
+            var next = concurrent
+            while let (index, hours) = try await group.next() {
+                grid[index] = hours
+                if next < count { schedule(next); next += 1 }
+            }
+            return grid
         }
+        let frames = Self.frames(from: grid)
+        guard !frames.isEmpty else { throw Problem.invalidReading }
+        return try await AppleWeatherField(region: region, frames: frames, attribution: mark)
+    }
 
-        return AppleWeatherField(region: region, frames: Self.frames(from: grid), attribution: mark)
+    private func serviceAttribution() async throws -> WeatherAttribution {
+        if let attribution { return attribution }
+        let mark = try await WeatherService.shared.attribution
+        attribution = mark
+        return mark
     }
 
     /// Turns one hourly series per grid point into whole-grid frames, keeping
     /// only the hours every point reported so no frame has a hole in it.
-    static func frames(from grid: [[Date: WeatherSample]]) -> [WeatherFrame] {
-        guard !grid.isEmpty else { return [] }
-        // Shortcuts starts each point's hours at that point's local hour, so
-        // in a half-hour time zone a point can begin an hour after the rest.
-        // Let its first hour stand in for the one before, rather than lose the
-        // current hour for the whole grid.
-        var grid = grid
-        if let earliest = grid.compactMap({ $0.keys.min() }).min() {
-            let next = earliest.addingTimeInterval(3600)
-            for index in grid.indices where grid[index][earliest] == nil {
-                if let sample = grid[index][next] { grid[index][earliest] = sample }
-            }
-        }
-        let first = grid[0]
+    private static func frames(from grid: [[Date: WeatherSample]]) -> [WeatherFrame] {
+        guard let first = grid.first else { return [] }
         let shared = first.keys
             .filter { date in grid.allSatisfy { $0[date] != nil } }
             .sorted()

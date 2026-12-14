@@ -15,6 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var leftAt: TimeInterval?
     private var menuIsOpen = false
     private var resetGlobeAction: (() -> Void)?
+    private var mapModeAction: (() -> Void)?
     private var globeLayerAction: ((GlobeLayer) -> Void)?
 
     private var timer: Timer?
@@ -23,7 +24,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         DaylightMapView.prepareGlobe()
-        ShortcutWeather.removeLeftovers()
         let timer = Timer(timeInterval: 0.09, target: self, selector: #selector(checkPointer),
                           userInfo: nil, repeats: true)
         timer.tolerance = 0.02
@@ -49,7 +49,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        ShortcutWeather.terminateRunning()
         timer?.invalidate()
         if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
         if let localMonitor { NSEvent.removeMonitor(localMonitor) }
@@ -157,6 +156,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc private func changeMapMode() { mapModeAction?() }
+
     @objc private func changeGlobeLayer(_ sender: NSMenuItem) {
         if let layer = GlobeLayer(rawValue: sender.tag) { globeLayerAction?(layer) }
     }
@@ -164,10 +165,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func showOptions(_ options: GlobeMenu) {
         let menu = NSMenu()
         resetGlobeAction = options.reset
+        mapModeAction = options.toggleMap
         globeLayerAction = options.selectLayer
         defer {
             resetGlobeAction = nil
             globeLayerAction = nil
+            mapModeAction = nil
         }
         if options.selectLayer != nil {
             let layerMenu = NSMenu()
@@ -179,6 +182,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             let layers = menu.addItem(withTitle: "Weather Layers", action: nil, keyEquivalent: "")
             layers.submenu = layerMenu
+        }
+        if options.toggleMap != nil {
+            let item = menu.addItem(withTitle: options.regionalMap ? "Show 3D Globe" : "Show Regional Map",
+                                    action: #selector(changeMapMode), keyEquivalent: "")
+            item.target = self
         }
         if options.reset != nil {
             let reset = menu.addItem(withTitle: "Reset Globe", action: #selector(Self.resetGlobe), keyEquivalent: "")

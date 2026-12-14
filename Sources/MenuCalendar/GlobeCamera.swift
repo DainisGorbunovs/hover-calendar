@@ -8,7 +8,7 @@ struct GlobeCamera {
 
     static let minimumZoom = 0.78
     static let maximumZoom = 7.20
-    static let overviewZoom = 3.10
+    static let overviewZoom = 1.02
     static let cityZoom = 3.50
 
     static func overview(sun: SolarPosition, home: WorldClockLocation? = WorldClockLocation.localOrDefault) -> Self {
@@ -85,10 +85,14 @@ struct GlobeCamera {
     }
 
     func project(_ location: WorldClockLocation, in size: CGSize) -> CGPoint? {
+        project(latitude: location.latitude, longitude: location.longitude, in: size)
+    }
+
+    func project(latitude degrees: Double, longitude meridian: Double, in size: CGSize) -> CGPoint? {
         let radians = Double.pi / 180
-        let latitude = location.latitude * radians
+        let latitude = degrees * radians
         let centralLatitude = self.latitude * radians
-        let longitude = (location.longitude - self.longitude) * radians
+        let longitude = (meridian - self.longitude) * radians
 
         let alongMeridian = cos(latitude) * cos(longitude)
         let depth = sin(centralLatitude) * sin(latitude) + cos(centralLatitude) * alongMeridian

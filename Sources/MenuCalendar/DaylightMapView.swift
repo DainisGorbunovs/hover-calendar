@@ -30,17 +30,19 @@ struct DaylightMapView: View {
     @State private var preparing = true
     @State private var followsHome = true
     @AppStorage("GlobeLayer") private var layer = GlobeLayer.daylight
-    @State private var weather: AppleWeatherField?
-    @State private var weatherProblem: AppleWeatherService.Problem?
-    @State private var weatherFailed = false
+    @State private var regionalMap = false
+    @State private var mapFocus = 0
+    @State private var forecast: GlobeForecast?
+    @State private var forecastKey: GlobeForecastKey?
+    @State private var citySample: (WorldClockLocation, WeatherSample)?
+    private struct CityRequest: Hashable { let id: String; let lat: Double; let lon: Double; let period: Int }
 
-    private struct WeatherLoadKey: Hashable {
-        let region: WeatherRegion
-        let quarterHour: Int
+    private struct Request: Hashable {
+        let key: GlobeForecastKey
+        let minute: Int
     }
 
-    private var hasWeatherView: Bool { layer != .daylight }
-    private var zoomLimit: Double { hasWeatherView ? WeatherRegion.mapZoom : GlobeCamera.maximumZoom }
+    private var zoomLimit: Double { layer == .daylight ? GlobeCamera.maximumZoom : WeatherRegion.mapZoom }
 
     private struct Textures {
         let day: URL
@@ -80,43 +82,65 @@ struct DaylightMapView: View {
         self.focusRequests = focusRequests
         self.showOptions = showOptions
 
-        let overview = GlobeCamera.overview(sun: SolarPosition(at: .now), home: location.place ?? WorldClockLocation.localOrDefault)
-        var start = selected.wrappedValue.map { overview.focused(on: $0) } ?? overview
-        let savedLayer = GlobeLayer(rawValue: UserDefaults.standard.integer(forKey: "GlobeLayer")) ?? .daylight
-        if savedLayer != .daylight {
-            start.zoom = WeatherRegion.mapZoom
-        }
-        _camera = State(initialValue: start)
+        let home = selected.wrappedValue ?? location.place ?? WorldClockLocation.localOrDefault
+        _camera = State(initialValue: GlobeCamera.overview(sun: SolarPosition(at: .now), home: home))
     }
 
     var body: some View {
         TimelineView(.everyMinute) { context in
             let sun = SolarPosition(at: context.date)
             let city = selected ?? location.place ?? WorldClockLocation.localOrDefault
-            let region = city.map(WeatherRegion.init(around:))
-            let field = weather?.region == region ? weather : nil
-            let request = hasWeatherView ? region.map {
-                WeatherLoadKey(region: $0, quarterHour: Int(context.date.timeIntervalSince1970 / 900))
-            } : nil
-            scene(active: city, at: context.date, sun: sun, field: field)
+            let key = layer == .daylight || regionalMap ? nil : city.map {
+                GlobeForecastKey(region: WeatherRegion(camera: camera), layer: layer, city: $0.id,
+                                 latitude: $0.latitude, longitude: $0.longitude)
+            }
+            let visible = key != nil && forecastKey?.city == city?.id && forecastKey?.layer == layer ? forecast : nil
+            scene(active: city, at: context.date, sun: sun, forecast: visible)
                 .overlay(alignment: .bottomLeading) {
-                    if let city {
-                        if layer == .daylight {
-                            GlobeSolarBadge(city: city, instant: context.date).equatable()
-                                .padding(5)
-                                .id(city.id)
-                                .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(y: 3)))
-                                .allowsHitTesting(false)
-                        } else {
-                            GlobeWeatherBadge(layer: layer, city: city.name, field: field,
-                                              instant: context.date,
-                                              problem: weatherProblem, failed: weatherFailed)
-                                .padding(5)
-                        }
+                    if let city, !regionalMap {
+                        GlobeSolarBadge(city: city, instant: context.date).equatable()
+                            .padding(5)
+                            .id(city.id)
+                            .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(y: 3)))
+                            .allowsHitTesting(false)
                     }
                 }
-                .task(id: request) {
-                    if let request { await loadWeather(request.region) }
+                .overlay(alignment: .bottomTrailing) {
+                    if !regionalMap, layer != .daylight, let city {
+                        GlobeLayerReading(layer: layer, forecast: visible, city: city, date: context.date,
+                                          citySample: citySample?.0 == city ? citySample?.1 : nil)
+                            .padding(5)
+                    }
+                }
+                .task(id: AppleWeatherService.entitled && key != nil ? city.map {
+                    CityRequest(id: $0.id, lat: $0.latitude, lon: $0.longitude,
+                                period: Int(context.date.timeIntervalSince1970 / 600))
+                } : nil) {
+                    if AppleWeatherService.entitled, key != nil, let city,
+                       let reading = try? await AppleWeatherService.shared.cityReading(for: city), !Task.isCancelled {
+                        citySample = (city, reading)
+                    }
+                }
+                .task(id: key.map { Request(key: $0, minute: Int(context.date.timeIntervalSince1970 / 60)) }) {
+                    guard let key, let city else { return }
+                    if let cached = await GlobeForecasts.shared.cached(key) {
+                        guard !Task.isCancelled else { return }
+                        forecastKey = key
+                        forecast = cached
+                        return
+                    }
+                    do {
+                        // Let an orbit or city flight settle before fetching a new footprint.
+                        try await Task.sleep(nanoseconds: 220_000_000)
+                        let result = try await GlobeForecasts.shared.load(key, city: city)
+                        try Task.checkCancellation()
+                        forecastKey = key
+                        forecast = result
+                    } catch {
+                        guard !Task.isCancelled else { return }
+                        forecastKey = key
+                        forecast = .unavailable
+                    }
                 }
         }
         .task {
@@ -139,41 +163,16 @@ struct DaylightMapView: View {
         .onDisappear { stopCameraMotion() }
     }
 
-    private func loadWeather(_ region: WeatherRegion) async {
-        weatherFailed = false
-        weatherProblem = nil
-        // Use what the service already holds; failing that, Weather's own
-        // forecast for a place it tracks is on this Mac, so show it at once
-        // while a fuller grid is fetched.
-        if weather?.region != region {
-            if let cached = await AppleWeatherService.shared.cachedField(for: region) {
-                weather = cached
-            } else if !AppleWeatherService.entitled,
-                      let quick = try? AppleWeatherService.storedField(for: region) {
-                weather = quick
-            }
-        }
-        do {
-            let loaded = try await AppleWeatherService.shared.field(for: region)
-            if !Task.isCancelled { weather = loaded }
-        } catch {
-            // A newer region took this one's place; that load will report.
-            guard !Task.isCancelled, !(error is CancellationError) else { return }
-            // Keep what is already showing for this region rather than blank it.
-            if weather?.region == region { return }
-            weatherProblem = error as? AppleWeatherService.Problem
-            weatherFailed = true
-        }
-    }
-
-    private func scene(active: WorldClockLocation?, at date: Date, sun: SolarPosition,
-                       field: AppleWeatherField?) -> some View {
+    private func scene(active: WorldClockLocation?, at date: Date, sun: SolarPosition, forecast: GlobeForecast?) -> some View {
         let shape = RoundedRectangle(cornerRadius: 7)
 
         return ZStack(alignment: .topTrailing) {
-            if let metal {
+            if regionalMap, layer != .daylight, let active {
+                RegionalWeatherMap(city: active, layer: layer, focus: mapFocus, input: input,
+                                   select: { focus(on: $0, withFeedback: true) })
+            } else if let metal {
                 GlobeScene(
-                    camera: camera, sun: sun, resources: metal, layer: layer, weather: field,
+                    camera: camera, sun: sun, resources: metal, layer: layer, weather: forecast?.field, tiles: forecast?.tiles,
                     instant: date, selectedID: active?.id,
                     select: { location in focus(on: location, withFeedback: true) },
                     input: input, devicePlace: location.place,
@@ -209,18 +208,31 @@ struct DaylightMapView: View {
         }
         .frame(height: 221)
         .background(palette.track, in: shape)
+        .overlay(alignment: .topLeading) {
+            HStack(spacing: 3) {
+                ForEach([GlobeLayer.temperature, .wind, .precipitation]) { choice in
+                    globeControl(choice.symbol, label: choice.title, selected: layer == choice) {
+                        selectLayer(layer == choice ? .daylight : choice)
+                    }
+                }
+            }
+            .padding(5)
+        }
         .overlay(alignment: .topTrailing) {
             globeControl("ellipsis", label: "Options") {
                 showOptions(GlobeMenu(
-                    reset: metal == nil ? nil : {
+                    reset: {
+                        mapFocus &+= 1
                         selected = nil
                         followsHome = true
                         transition(to: overview(sun: sun))
                         feedback(.alignment)
                     },
                     layer: layer,
-                    selectLayer: metal == nil ? nil : { choice in
-                        selectLayer(choice, for: active, sun: sun)
+                    regionalMap: regionalMap,
+                    toggleMap: layer == .daylight ? nil : { regionalMap.toggle() },
+                    selectLayer: { choice in
+                        selectLayer(choice)
                     }
                 ))
             }
@@ -230,17 +242,18 @@ struct DaylightMapView: View {
         .overlay { shape.strokeBorder(palette.outline, lineWidth: 0.75).allowsHitTesting(false) }
     }
 
-    private func globeControl(_ symbol: String, label: String, action: @escaping () -> Void) -> some View {
+    private func globeControl(_ symbol: String, label: String, selected: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(Color.white.opacity(0.9))
                 .frame(width: 22, height: 19)
-                .background(Color(white: 0.16).opacity(0.88), in: RoundedRectangle(cornerRadius: 5))
+                .background(selected ? palette.accent : Color(white: 0.16).opacity(0.88), in: RoundedRectangle(cornerRadius: 5))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
+        .accessibilityAddTraits(selected ? .isSelected : [])
         .help(label)
     }
 
@@ -311,7 +324,7 @@ struct DaylightMapView: View {
         pinchStart = nil
 
         let zoom = camera.zoom
-        let overview = hasWeatherView ? WeatherRegion.mapZoom : GlobeCamera.overviewZoom
+        let overview = GlobeCamera.overviewZoom
         let target = abs(zoom - overview) < 0.045
             ? overview : min(zoomLimit, max(GlobeCamera.minimumZoom, zoom))
         if abs(zoom - target) > 0.001 {
@@ -353,7 +366,8 @@ struct DaylightMapView: View {
         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) {
             selected = location
         }
-        if metal != nil {
+        mapFocus &+= 1
+        if metal != nil, !regionalMap {
             let target = focusedCamera(on: location)
             if reduceMotion {
                 stopCameraMotion()
@@ -420,26 +434,26 @@ struct DaylightMapView: View {
         feedback(.levelChange)
     }
 
-    private func selectLayer(_ choice: GlobeLayer, for city: WorldClockLocation?, sun: SolarPosition) {
-        let wasWeather = hasWeatherView
+    private func selectLayer(_ choice: GlobeLayer) {
         layer = choice
-        if choice == .daylight, wasWeather {
-            transition(to: selected.map { camera.focused(on: $0) } ?? overview(sun: sun))
-        } else if hasWeatherView, !wasWeather, let city {
-            transition(to: focusedCamera(on: city))
+        if choice == .daylight {
+            regionalMap = false
+            if camera.zoom > zoomLimit {
+                var target = camera
+                target.zoom = zoomLimit
+                transition(to: target)
+            }
         }
     }
 
     private func focusedCamera(on city: WorldClockLocation) -> GlobeCamera {
         var target = camera.focused(on: city)
-        if hasWeatherView { target.zoom = WeatherRegion.mapZoom }
+        if layer != .daylight { target.zoom = max(1.12, camera.zoom) }
         return target
     }
 
     private func overview(sun: SolarPosition) -> GlobeCamera {
-        var target = GlobeCamera.overview(sun: sun, home: location.place ?? WorldClockLocation.localOrDefault)
-        if hasWeatherView { target.zoom = WeatherRegion.mapZoom }
-        return target
+        GlobeCamera.overview(sun: sun, home: location.place ?? WorldClockLocation.localOrDefault)
     }
 
     private func feedback(_ pattern: NSHapticFeedbackManager.FeedbackPattern) {
@@ -453,6 +467,7 @@ private struct GlobeScene: View {
     let resources: GlobeMetalRenderer.Resources
     let layer: GlobeLayer
     let weather: AppleWeatherField?
+    let tiles: GlobeTileField?
     let instant: Date
     let selectedID: String?
     let select: (WorldClockLocation) -> Void
@@ -468,8 +483,14 @@ private struct GlobeScene: View {
             }
             ZStack {
                 GlobeMetalView(camera: camera, sun: sun, resources: resources, layer: layer,
-                               weather: weather, instant: instant)
+                               weather: weather, tiles: tiles, instant: instant)
                     .allowsHitTesting(false)
+
+                if layer != .daylight {
+                    GlobePlaceLabels(camera: camera, pins: pins.map { ($0.location.name, $0.point) },
+                                     selectedName: pins.first { $0.id == selectedID }?.location.name)
+                        .allowsHitTesting(false)
+                }
 
                 ForEach(pins) { pin in
                     GlobePin(selected: pin.id == selectedID)

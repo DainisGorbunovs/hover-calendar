@@ -16,12 +16,18 @@ struct WindField {
         guard side >= 2, earlier.samples.count == side * side, later.samples.count == side * side
         else { return nil }
         let blend = Float(progress)
-        vectors = zip(earlier.samples, later.samples).map { start, end in
+        let vectors = zip(earlier.samples, later.samples).map { start, end in
             let a = SIMD2(Float(start.east), Float(start.north))
             let b = SIMD2(Float(end.east), Float(end.north))
             return a + (b - a) * blend
         }
+        self.init(region: region, side: side, vectors: vectors)
+    }
+
+    init?(region: WeatherRegion, side: Int, vectors: [SIMD2<Float>]) {
+        guard side >= 2, vectors.count == side * side else { return nil }
         self.side = side
+        self.vectors = vectors
         let kilometresPerDegree: Float = 111.32
         extent = SIMD2(Float(region.longitudeSpan) * kilometresPerDegree
                          * Float(cos(region.latitude * .pi / 180)),
