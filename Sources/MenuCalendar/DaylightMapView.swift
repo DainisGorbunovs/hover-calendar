@@ -34,6 +34,14 @@ struct DaylightMapView: View {
     @State private var mapFocus = 0
     @State private var forecast: GlobeForecast?
     @State private var forecastKey: GlobeForecastKey?
+    /// The camera the globe last fetched weather for. The fetch task keys off
+    /// this rather than the live camera, so dragging never restarts the fetch
+    /// or swaps the texture mid-gesture — it re-targets only once the camera
+    /// settles (see `settleCamera`).
+    @State private var fetchCamera: GlobeCamera?
+    /// Bumps every time the camera changes, so a trailing task can wait for
+    /// movement to stop before fetching the settled footprint.
+    @State private var cameraGeneration = 0
     @State private var citySample: (WorldClockLocation, WeatherSample)?
     private struct CityRequest: Hashable { let id: String; let lat: Double; let lon: Double; let period: Int }
 
@@ -83,18 +91,24 @@ struct DaylightMapView: View {
         self.showOptions = showOptions
 
         let home = selected.wrappedValue ?? location.place ?? WorldClockLocation.localOrDefault
-        _camera = State(initialValue: GlobeCamera.overview(sun: SolarPosition(at: .now), home: home))
+        let initial = GlobeCamera.overview(sun: SolarPosition(at: .now), home: home)
+        _camera = State(initialValue: initial)
+        _fetchCamera = State(initialValue: initial)
     }
 
     var body: some View {
         TimelineView(.everyMinute) { context in
             let sun = SolarPosition(at: context.date)
             let city = selected ?? location.place ?? WorldClockLocation.localOrDefault
-            let key = layer == .daylight || regionalMap ? nil : city.map {
-                GlobeForecastKey(region: WeatherRegion(camera: camera), layer: layer, city: $0.id,
+            // The forecast follows the settled camera, not the moving one: the
+            // fetch task keys off `fetchCamera`, which only updates once the
+            // globe stops moving, so a drag never swaps the texture mid-gesture
+            // — the heatmap stays pinned to the geography while orbiting.
+            let settled = layer == .daylight || regionalMap ? nil : city.map {
+                GlobeForecastKey(region: WeatherRegion(camera: fetchCamera ?? camera), layer: layer, city: $0.id,
                                  latitude: $0.latitude, longitude: $0.longitude)
             }
-            let visible = key != nil && forecastKey?.city == city?.id && forecastKey?.layer == layer ? forecast : nil
+            let visible = settled != nil && forecastKey?.city == city?.id && forecastKey?.layer == layer ? forecast : nil
             scene(active: city, at: context.date, sun: sun, forecast: visible)
                 .overlay(alignment: .bottomLeading) {
                     if let city, !regionalMap {
@@ -112,33 +126,31 @@ struct DaylightMapView: View {
                             .padding(5)
                     }
                 }
-                .task(id: AppleWeatherService.entitled && key != nil ? city.map {
+                .task(id: AppleWeatherService.entitled && settled != nil ? city.map {
                     CityRequest(id: $0.id, lat: $0.latitude, lon: $0.longitude,
                                 period: Int(context.date.timeIntervalSince1970 / 600))
                 } : nil) {
-                    if AppleWeatherService.entitled, key != nil, let city,
+                    if AppleWeatherService.entitled, settled != nil, let city,
                        let reading = try? await AppleWeatherService.shared.cityReading(for: city), !Task.isCancelled {
                         citySample = (city, reading)
                     }
                 }
-                .task(id: key.map { Request(key: $0, minute: Int(context.date.timeIntervalSince1970 / 60)) }) {
-                    guard let key, let city else { return }
-                    if let cached = await GlobeForecasts.shared.cached(key) {
+                .task(id: settled.map { Request(key: $0, minute: Int(context.date.timeIntervalSince1970 / 60)) }) {
+                    guard let settled, let city else { return }
+                    if let cached = await GlobeForecasts.shared.cached(settled) {
                         guard !Task.isCancelled else { return }
-                        forecastKey = key
+                        forecastKey = settled
                         forecast = cached
                         return
                     }
                     do {
-                        // Let an orbit or city flight settle before fetching a new footprint.
-                        try await Task.sleep(nanoseconds: 220_000_000)
-                        let result = try await GlobeForecasts.shared.load(key, city: city)
+                        let result = try await GlobeForecasts.shared.load(settled, city: city)
                         try Task.checkCancellation()
-                        forecastKey = key
+                        forecastKey = settled
                         forecast = result
                     } catch {
                         guard !Task.isCancelled else { return }
-                        forecastKey = key
+                        forecastKey = settled
                         forecast = .unavailable
                     }
                 }
@@ -147,11 +159,30 @@ struct DaylightMapView: View {
             metal = await Self.preparation.value
             preparing = false
             if metal != nil, let selected {
-                camera = focusedCamera(on: selected)
+                let target = focusedCamera(on: selected)
+                camera = target
+                fetchCamera = target
             }
+        }
+        // Debounce: every camera change re-keys this task and cancels the
+        // previous sleep, so `fetchCamera` only catches up once the globe has
+        // been still for a moment. Until then the fetch task keeps drawing the
+        // last settled footprint, and the heatmap tracks the geography instead
+        // of jumping with every pointer move.
+        .task(id: cameraGeneration) {
+            guard layer != .daylight, !regionalMap else { return }
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard !Task.isCancelled else { return }
+            fetchCamera = camera
+        }
+        .onChange(of: regionalMap) { isRegional in
+            if !isRegional { fetchCamera = camera }
         }
         .onReceive(swipes, perform: orbitWithTrackpad)
         .onReceive(input.globePinches, perform: pinch)
+        .onChange(of: camera) { _ in
+            cameraGeneration &+= 1
+        }
         .onChange(of: location.coordinate) { _ in
             guard followsHome else { return }
             transition(to: overview(sun: SolarPosition(at: .now)))
@@ -443,6 +474,8 @@ struct DaylightMapView: View {
                 target.zoom = zoomLimit
                 transition(to: target)
             }
+        } else {
+            fetchCamera = camera
         }
     }
 

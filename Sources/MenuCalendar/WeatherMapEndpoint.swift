@@ -33,6 +33,7 @@ enum WeatherMapEndpoint {
 
     case temperature(x: Int, y: Int, zoom: Int)
     case precipitationForecast(x: Int, y: Int, zoom: Int, startTime: Date)
+    case wind(x: Int, y: Int, zoom: Int)
     case airQuality(x: Int, y: Int, zoom: Int, country: String)
 
     /// The request path, matching the product names `WeatherMapCache`
@@ -41,6 +42,7 @@ enum WeatherMapEndpoint {
         switch self {
         case .temperature: "/v1/mapOverlay/temperature"
         case .precipitationForecast: "/v1/mapOverlay/precipitationForecast"
+        case .wind: "/v1/mapOverlay/wind"
         case .airQuality: "/v1/mapOverlay/airQuality"
         }
     }
@@ -50,6 +52,7 @@ enum WeatherMapEndpoint {
         switch self {
         case .temperature(_, _, let zoom),
              .precipitationForecast(_, _, let zoom, _),
+             .wind(_, _, let zoom),
              .airQuality(_, _, let zoom, _):
             return zoom
         }
@@ -61,6 +64,7 @@ enum WeatherMapEndpoint {
         switch self {
         case .temperature(let x, let y, _),
              .precipitationForecast(let x, let y, _, _),
+             .wind(let x, let y, _),
              .airQuality(let x, let y, _, _):
             column = x; row = y
         }
@@ -74,7 +78,7 @@ enum WeatherMapEndpoint {
             items.append(URLQueryItem(name: "startTime", value: Self.hour(start)))
         case .airQuality(_, _, _, let country):
             items.append(URLQueryItem(name: "country", value: country))
-        case .temperature:
+        case .temperature, .wind:
             break
         }
         items.append(URLQueryItem(name: "geo", value: countryCode))

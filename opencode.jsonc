@@ -1,0 +1,19 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "ollama/qwen4-uncensored:256k",
+  "providers": {
+    "ollama": {
+      "models": {
+        "qwen4-uncensored:256k": {
+          "modelID": "qwen4-uncensored:256k",
+          "limit": {
+            "context": 262144,
+            "input": 253952,
+            "output": 8192
+          }
+        }
+      }
+    }
+  }
+}
+

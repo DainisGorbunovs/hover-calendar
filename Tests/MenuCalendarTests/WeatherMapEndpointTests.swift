@@ -47,6 +47,10 @@ final class WeatherMapEndpointTests: XCTestCase {
         XCTAssertEqual(air.path, "/v1/mapOverlay/airQuality")
         let airItems = try XCTUnwrap(URLComponents(string: air.absoluteString)?.queryItems)
         XCTAssertTrue(airItems.contains { $0.name == "country" && $0.value == "GB" })
+        let wind = try XCTUnwrap(WeatherMapEndpoint.wind(x: 1, y: 0, zoom: 1).url(countryCode: "US"))
+        XCTAssertEqual(wind.path, "/v1/mapOverlay/wind")
+        let windItems = try XCTUnwrap(URLComponents(string: wind.absoluteString)?.queryItems)
+        XCTAssertTrue(windItems.contains { $0.name == "colorFormat" && $0.value == "agr" })
     }
 
     func testRequestHeadersMatchTheCapture() throws {

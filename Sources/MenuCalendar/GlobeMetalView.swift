@@ -231,7 +231,7 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
         weatherLayer = layer
         cachedTileMode = 0
         if let tiles, tiles.layer == layer {
-            cachedTileMode = layer == .precipitation ? 2 : 1
+            cachedTileMode = layer == .precipitation && tiles.source == .cache ? 2 : 1
             guard weatherIdentity != tiles.identity else { return }
             let width = tiles.width, height = tiles.height
             guard tiles.pixels.count == width * height,
