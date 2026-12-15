@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import HoverCalendarKit
 import UniformTypeIdentifiers
+import os
 import simd
 
 struct FlyoverPreset: Identifiable, Hashable {
@@ -169,8 +170,29 @@ final class FlyoverStore: ObservableObject {
     @Published var cameraDistance: Float = FlyoverPreset.curated[0].initialDistance
     @Published var cameraTargetEnu: SIMD3<Float> = SIMD3<Float>(0, 0, FlyoverPreset.curated[0].initialTargetHeight)
 
-    // Free 6-DoF camera (active in Street View OR Solved Photo Localization mode)
-    @Published var freeCameraPose: FreeCameraPose?
+    // Free 6-DoF camera (active in Free-Fly, Street View, OR Solved Photo Localization mode)
+    @Published var freeCameraPose: FreeCameraPose? {
+        didSet { freeCameraRevision &+= 1 }
+    }
+    var freeCameraRevision: UInt64 = 0
+
+    // Continuous Street-to-Sky Free-Fly & Native Metal 3D Gaussian Splatting state
+    @Published var freeFlyMode: Bool = false
+    @Published var showSplatPanel: Bool = false
+    @Published var showGaussianSplat: Bool = true
+    @Published var splatStandaloneMode: Bool = false
+    @Published var splatBlendAlpha: Float = 1.0
+    @Published var splatSplitEnabled: Bool = false
+    @Published var splatSplitPosition: Float = 0.55
+    @Published var isBakingSplat: Bool = false
+    @Published var splatBakeProgress: Double = 0
+    @Published var splatStatus: String?
+    @Published var splatGaussianCount: Int = 0
+    @Published var splatPsnrDb: Float = 0
+    @Published var splatSurveyDate: String?
+    @Published var splatLoadedFromCache: Bool = false
+    var splatSampleStreetPose: FreeCameraPose?
+    var splatSampleBirdsEyePose: FreeCameraPose?
 
     // Unified Look Around Street View integration
     @Published var streetNodes: [StreetCaptureNode] = []
@@ -204,6 +226,10 @@ final class FlyoverStore: ObservableObject {
     private var loadGeneration: UInt64 = 0
     private var loadTask: Task<Void, Never>?
     private var streetTask: Task<Void, Never>?
+    private var splatBakeTask: Task<Void, Never>?
+    private var splatCancelFlag = OSAllocatedUnfairLock(initialState: false)
+
+    var liveMuninClient: FfiLiveMuninClient? { muninClient }
 
     var totalVertices: Int {
         loadedTiles.reduce(0) { $0 + Int($1.vertexCount) }
@@ -251,8 +277,10 @@ final class FlyoverStore: ObservableObject {
     }
 
     func selectPreset(_ preset: FlyoverPreset) {
+        exitFreeFlyMode()
         exitStreetView()
         clearLocalizationOverlay()
+        clearGaussianSplat()
         locationTitle = preset.title
         detailZoom = preset.defaultZoom
         gridRadius = preset.defaultRadius
@@ -264,8 +292,10 @@ final class FlyoverStore: ObservableObject {
     }
 
     func jumpTo(lat: Double, lon: Double, title: String? = nil) {
+        exitFreeFlyMode()
         exitStreetView()
         clearLocalizationOverlay()
+        clearGaussianSplat()
         let label = title ?? String(format: "%.4f°, %.4f°", lat, lon)
         locationTitle = label
         cameraTargetEnu = SIMD3<Float>(0, 0, 50)
@@ -376,11 +406,274 @@ final class FlyoverStore: ObservableObject {
                 let totalH = self.skyscraperTileCount
                 self.statusText = "\(self.loadedTiles.count) tiles · \(self.totalTriangles.formatted()) tris · \(totalH) h>0"
                 self.reprojectStreetNodeHeights()
+                self.tryLoadCachedSplatForCurrentLocation()
             } catch {
                 guard let self, !Task.isCancelled, self.loadGeneration == gen else { return }
                 self.isLoading = false
                 self.statusText = "Flyover error: \(error.localizedDescription)"
             }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Continuous Street-to-Sky Free-Fly & Photorealistic 3D Gaussian Splats
+    // -----------------------------------------------------------------------
+
+    func toggleFreeFlyMode() {
+        if freeFlyMode {
+            exitFreeFlyMode()
+        } else {
+            enterFreeFlyMode()
+        }
+    }
+
+    func enterFreeFlyMode(pose: FreeCameraPose? = nil) {
+        exitStreetView()
+        autoOrbit = false
+        let startPose = pose ?? renderer?.currentEffectiveCameraPose() ?? FreeCameraPose.fromYawPitchRoll(
+            eye: SIMD3<Float>(0, -140, max(30, elevationSpanMeters.0 + 60)),
+            yawDeg: 0, pitchDeg: -22, fovYDeg: 58
+        )
+        freeFlyMode = true
+        freeCameraPose = startPose
+        showTransientNotice("Free-Fly ON · WASD/Arrows move · E/Space rise · Q/C descend · Scroll glide · F/Esc exit")
+    }
+
+    func exitFreeFlyMode() {
+        guard freeFlyMode else { return }
+        if let cur = renderer?.freeCameraPose {
+            // Smoothly hand off back to orbit camera looking ahead of where you flew
+            let lookTarget = cur.eye + cur.forward * 140.0
+            cameraTargetEnu = SIMD3<Float>(lookTarget.x, lookTarget.y, max(elevationSpanMeters.0, lookTarget.z))
+            cameraYawDeg = cur.yawDeg
+            cameraPitchDeg = max(12.0, min(75.0, -cur.pitchDeg))
+            cameraDistance = max(60.0, min(800.0, length(cur.eye - cameraTargetEnu)))
+            renderer?.snapCamera(
+                yawDeg: cameraYawDeg, pitchDeg: cameraPitchDeg,
+                distance: cameraDistance, target: cameraTargetEnu
+            )
+        }
+        renderer?.heldMoveKeys.removeAll()
+        freeFlyMode = false
+        freeCameraPose = nil
+    }
+
+    func flyToStreetLevel() {
+        if let sp = splatSampleStreetPose {
+            enterFreeFlyMode(pose: sp)
+            return
+        }
+        if let nearest = streetNodes.min(by: {
+            hypot($0.positionEnu.x - cameraTargetEnu.x, $0.positionEnu.y - cameraTargetEnu.y)
+                < hypot($1.positionEnu.x - cameraTargetEnu.x, $1.positionEnu.y - cameraTargetEnu.y)
+        }) {
+            let p = FreeCameraPose.fromYawPitchRoll(
+                eye: nearest.positionEnu - SIMD3<Float>(0, 0, 2.5),
+                yawDeg: Float(nearest.stop.headingDeg),
+                pitchDeg: 6.0,
+                fovYDeg: 62.0
+            )
+            enterFreeFlyMode(pose: p)
+        } else {
+            let p = FreeCameraPose.fromYawPitchRoll(
+                eye: SIMD3<Float>(0, 0, elevationSpanMeters.0 + 6.0),
+                yawDeg: cameraYawDeg, pitchDeg: 5.0, fovYDeg: 62.0
+            )
+            enterFreeFlyMode(pose: p)
+        }
+    }
+
+    func flyToBirdsEye() {
+        if let bp = splatSampleBirdsEyePose {
+            enterFreeFlyMode(pose: bp)
+            return
+        }
+        let span = elevationSpanMeters
+        let eye = SIMD3<Float>(cameraTargetEnu.x, cameraTargetEnu.y - 160.0, span.1 + 130.0)
+        let fwd = normalize(SIMD3<Float>(cameraTargetEnu.x, cameraTargetEnu.y, span.0 + 10.0) - eye)
+        let right = normalize(cross(fwd, SIMD3<Float>(0, 0, 1)))
+        let up = cross(right, fwd)
+        enterFreeFlyMode(pose: FreeCameraPose(eye: eye, forward: fwd, right: right, up: up, fovYDeg: 54.0))
+    }
+
+    func toggleGaussianSplatDisplay() {
+        guard splatGaussianCount > 0 else {
+            showSplatPanel = true
+            showTransientNotice("No 3DGS baked here yet — click Bake 3DGS Block!")
+            return
+        }
+        showGaussianSplat.toggle()
+        showTransientNotice(showGaussianSplat
+            ? "3D Gaussian Splats: ON (\(splatGaussianCount.formatted()))"
+            : "3D Gaussian Splats: OFF (raw Flyover mesh)")
+    }
+
+    func clearGaussianSplat() {
+        cancelSplatBake()
+        renderer?.splatEngine?.clear()
+        splatGaussianCount = 0
+        splatPsnrDb = 0
+        splatSurveyDate = nil
+        splatLoadedFromCache = false
+        splatStatus = nil
+        splatSampleStreetPose = nil
+        splatSampleBirdsEyePose = nil
+    }
+
+    func cancelSplatBake() {
+        splatCancelFlag.withLock { $0 = true }
+        splatBakeTask?.cancel()
+        splatBakeTask = nil
+        isBakingSplat = false
+    }
+
+    private func cachedSplatURL() -> URL {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        let dir = caches.appendingPathComponent("HoverCalendar/splats", isDirectory: true)
+        let key = String(format: "splat_%.4f_%.4f.ply", anchorLat, anchorLon)
+        return dir.appendingPathComponent(key)
+    }
+
+    func tryLoadCachedSplatForCurrentLocation() {
+        guard let engine = renderer?.splatEngine, !isBakingSplat else { return }
+        let url = cachedSplatURL()
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        if let meta = try? engine.loadPLY(from: url) {
+            // Re-align only if anchor matches closely (<20 m)
+            let dist = muninHaversineMeters(lat1: anchorLat, lon1: anchorLon, lat2: meta.anchorLat, lon2: meta.anchorLon)
+            if dist < 25.0 && abs(anchorAltWgs84 - meta.anchorAltWgs84) < 5.0 {
+                splatGaussianCount = engine.gaussianCount
+                splatPsnrDb = meta.finalPsnrDb
+                splatLoadedFromCache = true
+                showGaussianSplat = true
+                splatStatus = String(
+                    format: "Loaded cached 3DGS (%.1f dB · %@ Gaussians)",
+                    meta.finalPsnrDb, engine.gaussianCount.formatted()
+                )
+            } else {
+                engine.clear()
+            }
+        }
+    }
+
+    func bakePhotorealistic3DGSBlock(highQuality: Bool = false) {
+        guard let renderer, let engine = renderer.splatEngine, !loadedTiles.isEmpty else {
+            splatStatus = "Wait for Flyover 3D tiles to finish loading first."
+            return
+        }
+        cancelSplatBake()
+        splatCancelFlag.withLock { $0 = false }
+        showSplatPanel = true
+        isBakingSplat = true
+        showGaussianSplat = true
+        splatBlendAlpha = 1.0
+        splatLoadedFromCache = false
+        splatBakeProgress = 0.02
+        splatStatus = "Starting Zero-COLMAP Look Around + Flyover 3DGS bake…"
+
+        let lat = anchorLat
+        let lon = anchorLon
+        let alt = anchorAltWgs84
+        let title = locationTitle
+        let centerEnu = SIMD3<Float>(cameraTargetEnu.x, cameraTargetEnu.y, 0)
+        let span = elevationSpanMeters
+        let munin = muninClient
+        let saveURL = cachedSplatURL()
+        let cancelFlag = splatCancelFlag
+
+        var cfg = GSBakeConfig()
+        if highQuality {
+            cfg.streetRadiusM = 110.0
+            cfg.stopSpacingM = 6.0
+            cfg.maxStops = 24
+            cfg.trainWidth = 768
+            cfg.trainHeight = 512
+            cfg.totalIters = 4500
+            cfg.maxGaussians = 620_000
+            cfg.preferredLod = 2
+        } else {
+            cfg.streetRadiusM = 95.0
+            cfg.stopSpacingM = 6.5
+            cfg.maxStops = 18
+            cfg.trainWidth = 640
+            cfg.trainHeight = 448
+            cfg.totalIters = 3200
+            cfg.maxGaussians = 450_000
+            cfg.preferredLod = 2
+        }
+
+        splatBakeTask = Task { [weak self] in
+            let res = await Task.detached(priority: .userInitiated) {
+                GaussianSplatBaker.bakeBlock(
+                    engine: engine,
+                    renderer: renderer,
+                    muninClient: munin,
+                    anchorLat: lat,
+                    anchorLon: lon,
+                    anchorAltWgs84: alt,
+                    locationTitle: title,
+                    blockCenterEnu: centerEnu,
+                    minUp: span.0,
+                    maxUp: span.1,
+                    config: cfg,
+                    shouldCancel: { cancelFlag.withLock { $0 } },
+                    onProgress: { prog in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.isBakingSplat else { return }
+                            self.splatBakeProgress = prog.fraction
+                            self.splatStatus = prog.stage
+                            if prog.gaussianCount > 0 {
+                                self.splatGaussianCount = prog.gaussianCount
+                            }
+                            if prog.psnrDb > 0 {
+                                self.splatPsnrDb = prog.psnrDb
+                            }
+                        }
+                    }
+                )
+            }.value
+
+            guard let self else { return }
+            self.isBakingSplat = false
+            guard let res else {
+                self.splatStatus = "3DGS bake cancelled."
+                return
+            }
+
+            self.splatGaussianCount = res.gaussianCount
+            self.splatPsnrDb = res.finalPsnrDb
+            self.splatSurveyDate = res.surveyDate
+            self.splatSampleStreetPose = res.sampleStreetPose
+            self.splatSampleBirdsEyePose = res.sampleBirdsEyePose
+            self.splatStatus = String(
+                format: "Photorealistic 3DGS ready · %.1f dB · %@ Gaussians (%d street + %d aerial views, %.0fs)",
+                res.finalPsnrDb, res.gaussianCount.formatted(),
+                res.streetViewCount, res.aerialViewCount, res.elapsedSec
+            )
+
+            // Save binary `.ply` + sidecar to disk cache in background
+            Task.detached(priority: .utility) {
+                try? engine.savePLY(to: saveURL, trainingIters: cfg.totalIters, finalPsnrDb: res.finalPsnrDb)
+            }
+        }
+    }
+
+    func exportTrainedSplatPLY() {
+        guard let engine = renderer?.splatEngine, engine.gaussianCount > 0 else { return }
+        let safeName = locationTitle
+            .lowercased()
+            .replacingOccurrences(of: " ", with: "-")
+            .filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+        let desktop = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory())
+        let dst = desktop.appendingPathComponent("Flyover3D-\(safeName.isEmpty ? "scene" : safeName)-3dgs.ply")
+        do {
+            try engine.savePLY(to: dst, trainingIters: 2400, finalPsnrDb: splatPsnrDb)
+            showTransientNotice("Exported 3DGS .ply (\(engine.gaussianCount.formatted()) Gaussians) to Desktop")
+            NSWorkspace.shared.activateFileViewerSelecting([dst])
+        } catch {
+            showTransientNotice("PLY export failed: \(error.localizedDescription)")
         }
     }
 

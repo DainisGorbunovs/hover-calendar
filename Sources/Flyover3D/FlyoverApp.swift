@@ -17,6 +17,11 @@ struct Flyover3DApp {
             runLocalizationAndSim2RealTest(outDir: outDir)
             return
         }
+        if let idx = args.firstIndex(of: "--test-3dgs") {
+            let outDir = (idx + 1 < args.count) ? args[idx + 1] : "/tmp/flyover-3dgs-test"
+            runGaussianSplatVerification(outDir: outDir)
+            return
+        }
 
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
@@ -261,6 +266,137 @@ struct Flyover3DApp {
                 )
             case .failure(let err):
                 fputs("[6-DoF NYC Test] FAILED: \(err)\n", stderr)
+                exit(1)
+            }
+        }
+    }
+
+    /// End-to-end verification of our native Apple Silicon Metal 3.0 3D Gaussian Splatting engine:
+    /// 1) 200k-key GPU 4-bit stable radix sort verification
+    /// 2) Exact finite-difference gradient check across all 3DGS parameters (mean, scale, quat, opacity, SH0/SH2)
+    /// 3) Real Zero-COLMAP Street-to-Sky Vauxhall 3DGS bake (Look Around + Flyover) + PLY save/reload + renders!
+    static func runGaussianSplatVerification(outDir: String) {
+        let outURL = URL(fileURLWithPath: outDir)
+        try? FileManager.default.createDirectory(at: outURL, withIntermediateDirectories: true)
+
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let renderer = FlyoverMetalRenderer(device: device),
+              let engine = renderer.splatEngine else {
+            fputs("error: failed to initialize Metal / GaussianSplatEngine\n", stderr)
+            exit(1)
+        }
+
+        // 1. GPU Radix Sort verification
+        let sortOk = engine.verifyRadixSort(count: 200_000)
+        print("[3DGS Test 1] Metal 4-bit GPU Radix Sort (200,000 random keys): \(sortOk ? "PASS" : "FAIL")")
+        if !sortOk { exit(1) }
+
+        // 2. Finite-difference numerical gradient verification
+        let (gradOk, gradSummary) = engine.verifyGradientsNumerically()
+        print("[3DGS Test 2] Metal Analytical vs Finite-Difference Gradients: \(gradOk ? "PASS" : "FAIL")\n  \(gradSummary)")
+        if !gradOk { exit(1) }
+
+        // 3. Real Vauxhall Street-to-Sky Photorealistic 3DGS Bake (Look Around + Flyover)
+        MainActor.assumeIsolated {
+            let store = FlyoverStore()
+            let vauxhall = FlyoverPreset.curated[0]
+            store.loadBlockingForPreview(preset: vauxhall)
+            renderer.uploadTilesIfNeeded(store.loadedTiles, revision: store.sceneRevision)
+            let span = store.elevationSpanMeters
+            renderer.minUpMeters = span.0
+            renderer.maxUpMeters = span.1
+
+            var cfg = GSBakeConfig()
+            cfg.streetRadiusM = 95.0
+            cfg.stopSpacingM = 6.5
+            cfg.maxStops = 18
+            cfg.trainWidth = 640
+            cfg.trainHeight = 448
+            cfg.totalIters = 3600
+            cfg.maxGaussians = 450_000
+            cfg.preferredLod = 2
+            cfg.debugDir = outURL
+
+            guard let res = GaussianSplatBaker.bakeBlock(
+                engine: engine,
+                renderer: renderer,
+                muninClient: store.liveMuninClient,
+                anchorLat: store.anchorLat,
+                anchorLon: store.anchorLon,
+                anchorAltWgs84: store.anchorAltWgs84,
+                locationTitle: vauxhall.title,
+                blockCenterEnu: .zero,
+                minUp: span.0,
+                maxUp: span.1,
+                config: cfg,
+                onProgress: { p in
+                    if p.iter == 0 || p.iter == 40 || p.iter % 200 == 0 || p.iter == p.totalIters {
+                        print("  [bake] \(p.stage)")
+                        fflush(stdout)
+                    }
+                }
+            ) else {
+                fputs("error: Vauxhall 3DGS bake returned nil\n", stderr)
+                exit(1)
+            }
+
+            print(String(
+                format: "[3DGS Test 3] Vauxhall Bake COMPLETE: %d stops (%@) -> %d street + %d aerial views -> %d Gaussians, PSNR=%.2f dB in %.1fs",
+                res.streetStopCount, res.surveyDate, res.streetViewCount, res.aerialViewCount,
+                res.gaussianCount, res.finalPsnrDb, res.elapsedSec
+            ))
+
+            // Save & reload standard binary 3DGS `.ply` to verify roundtrip
+            let plyURL = outURL.appendingPathComponent("vauxhall-3dgs.ply")
+            do {
+                try engine.savePLY(to: plyURL, trainingIters: cfg.totalIters, finalPsnrDb: res.finalPsnrDb)
+                let plySizeMB = Double((try? FileManager.default.attributesOfItem(atPath: plyURL.path)[.size] as? Int64) ?? 0) / (1024.0 * 1024.0)
+                let meta = try engine.loadPLY(from: plyURL)
+                print(String(
+                    format: "[3DGS Test 4] PLY Save/Reload OK: %.1f MB, reloaded %d Gaussians (anchor=%.5f, %.5f)",
+                    plySizeMB, engine.gaussianCount, meta?.anchorLat ?? 0, meta?.anchorLon ?? 0
+                ))
+
+                // Render Street-level, Novel Elevated Street Parallax, Mid-Altitude, and Bird's-Eye views!
+                if let streetPose = res.sampleStreetPose {
+                    try engine.renderPNG(
+                        pose: streetPose, width: 1280, height: 800,
+                        to: outURL.appendingPathComponent("3dgs-vauxhall-street.png")
+                    )
+                    // Pure novel viewpoint: elevated 5 m above road looking along the street!
+                    let novelPose = FreeCameraPose.fromYawPitchRoll(
+                        eye: streetPose.eye + SIMD3<Float>(0, 0, 5.0),
+                        yawDeg: streetPose.yawDeg + 12.0,
+                        pitchDeg: -4.0,
+                        fovYDeg: 62.0
+                    )
+                    try engine.renderPNG(
+                        pose: novelPose, width: 1280, height: 800,
+                        to: outURL.appendingPathComponent("3dgs-vauxhall-novel-street.png")
+                    )
+                }
+                try engine.renderPNG(
+                    pose: res.sampleMidPose, width: 1280, height: 800,
+                    to: outURL.appendingPathComponent("3dgs-vauxhall-mid.png")
+                )
+                try engine.renderPNG(
+                    pose: res.sampleBirdsEyePose, width: 1280, height: 800,
+                    to: outURL.appendingPathComponent("3dgs-vauxhall-birdseye.png")
+                )
+                // Also render seamless Z-composited Flyover skyline + 3DGS view!
+                renderer.showGaussianSplat = true
+                renderer.splatStandaloneMode = false
+                renderer.splatBlendAlpha = 1.0
+                renderer.showStreetNodes = false
+                try renderer.renderPreviewPNG(
+                    width: 1280, height: 800,
+                    to: outURL.appendingPathComponent("3dgs-vauxhall-fused-flyover.png"),
+                    poseOverride: res.sampleMidPose,
+                    includeOverlays: true
+                )
+                print("[3DGS Test 5] Wrote 5 PNGs to \(outURL.path)")
+            } catch {
+                fputs("3DGS PLY/render error: \(error)\n", stderr)
                 exit(1)
             }
         }

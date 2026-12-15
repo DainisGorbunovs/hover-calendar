@@ -269,6 +269,83 @@ impl Mcp4Mesh {
         }
         colors
     }
+
+    /// Sample colored 3D surface points (vertices + triangle centroids within `max_dist_m` of the
+    /// panorama origin) transformed accurately into an arbitrary target `EnuFrame` (for 3D Gaussian
+    /// Splatting initialization directly aligned with Flyover `C3M` photogrammetry).
+    ///
+    /// Returns packed `(positions_enu, colors_rgb)` where each vertex is `[e, n, u]` meters and
+    /// `[r, g, b]` in `0..=255`.
+    pub fn sample_surface_points_in_frame(
+        &self,
+        face_images: &[(u32, u32, u32, &[u8])],
+        calibrations: &[FaceCalibration],
+        target_frame: &crate::flyover::EnuFrame,
+        max_dist_m: f32,
+    ) -> (Vec<[f32; 3]>, Vec<[u8; 3]>) {
+        let local_frame = crate::flyover::EnuFrame::from_lla(
+            self.pose.lat,
+            self.pose.lon,
+            self.pose.alt,
+        );
+        let vert_colors = self.sample_vertex_colors(face_images, calibrations);
+        let max_d2 = max_dist_m * max_dist_m;
+
+        let mut out_pos = Vec::with_capacity(self.total_vertices() + self.total_triangles());
+        let mut out_col = Vec::with_capacity(self.total_vertices() + self.total_triangles());
+
+        let mut v_cursor = 0usize;
+        for face in &self.faces {
+            let n = face.vertices_enu.len();
+            let f_colors = &vert_colors[v_cursor..v_cursor + n];
+            v_cursor += n;
+
+            // Convert face vertices into target ENU frame
+            let mut target_verts = Vec::with_capacity(n);
+            let mut valid = vec![false; n];
+            for (i, v) in face.vertices_enu.iter().enumerate() {
+                let d2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+                // Skip very close car-roof hits (<2.0 m) and sky dome far shells (>max_dist_m)
+                if d2 < 4.0 || d2 > max_d2 || v[2] < -12.0 {
+                    target_verts.push([0.0f32; 3]);
+                    continue;
+                }
+                let ecef = local_frame.enu_to_ecef([v[0] as f64, v[1] as f64, v[2] as f64]);
+                let pt = target_frame.ecef_to_enu(ecef);
+                target_verts.push(pt);
+                valid[i] = true;
+                out_pos.push(pt);
+                out_col.push(f_colors[i]);
+            }
+
+            // Also add triangle centroids so large flat road/facade faces have denser 3DGS coverage
+            for tri in &face.triangles {
+                let i0 = tri[0] as usize;
+                let i1 = tri[1] as usize;
+                let i2 = tri[2] as usize;
+                if i0 >= n || i1 >= n || i2 >= n || !valid[i0] || !valid[i1] || !valid[i2] {
+                    continue;
+                }
+                let p0 = target_verts[i0];
+                let p1 = target_verts[i1];
+                let p2 = target_verts[i2];
+                let c0 = f_colors[i0];
+                let c1 = f_colors[i1];
+                let c2 = f_colors[i2];
+                out_pos.push([
+                    (p0[0] + p1[0] + p2[0]) / 3.0,
+                    (p0[1] + p1[1] + p2[1]) / 3.0,
+                    (p0[2] + p1[2] + p2[2]) / 3.0,
+                ]);
+                out_col.push([
+                    ((c0[0] as u16 + c1[0] as u16 + c2[0] as u16) / 3) as u8,
+                    ((c0[1] as u16 + c1[1] as u16 + c2[1] as u16) / 3) as u8,
+                    ((c0[2] as u16 + c1[2] as u16 + c2[2] as u16) / 3) as u8,
+                ]);
+            }
+        }
+        (out_pos, out_col)
+    }
 }
 
 // ---------------------------------------------------------------------------

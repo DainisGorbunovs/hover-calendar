@@ -997,6 +997,23 @@ pub struct FfiMuninDecodedFace {
     pub from_cache: bool,
 }
 
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiMuninSplatBundle {
+    pub pano_id: u64,
+    pub lat: f64,
+    pub lon: f64,
+    pub alt_wgs84_m: f64,
+    /// Stop eye position in the requested anchor ENU frame (`[east, north, up]` meters).
+    pub eye_enu: FfiEnuPoint,
+    /// Decoded cubemap HEIC faces at the requested LOD.
+    pub faces: Vec<FfiMuninDecodedFace>,
+    /// Packed little-endian `f32` triples `[e, n, u]` in anchor ENU meters (`12 * point_count` bytes).
+    pub points_enu_bytes: Vec<u8>,
+    /// Packed RGB8 triples `[r, g, b]` (`3 * point_count` bytes).
+    pub points_rgb_bytes: Vec<u8>,
+    pub point_count: u32,
+}
+
 fn map_munin_tile(t: munin::MuninTileData) -> FfiMuninTileData {
     FfiMuninTileData {
         z: t.z,
@@ -1220,6 +1237,92 @@ impl FfiLiveMuninClient {
             )
             .map(|p| p.to_string_lossy().into_owned())
             .map_err(|message| HoverFfiError::Runtime { message })
+    }
+
+    /// Fetch a Look Around stop's decoded cubemap faces AND colored 3D `MCP4` surface points
+    /// aligned into `(anchor_lat, anchor_lon, anchor_alt_m)` ENU meters in one cached call.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fetch_pano_splat_bundle(
+        &self,
+        imdata_id: u64,
+        build_id: u64,
+        tile_z: u32,
+        tile_x: u32,
+        tile_y: u32,
+        lod: u32,
+        calibrations: Vec<FfiMuninFaceCalibration>,
+        anchor_lat: f64,
+        anchor_lon: f64,
+        anchor_alt_m: f64,
+        max_dist_m: f32,
+    ) -> Result<FfiMuninSplatBundle, HoverFfiError> {
+        let mesh = self
+            .inner
+            .fetch_pano_mesh(imdata_id, build_id, tile_z, tile_x, tile_y)
+            .map_err(|message| HoverFfiError::Runtime { message })?;
+        let faces = self
+            .inner
+            .fetch_pano_faces(imdata_id, build_id, tile_z, tile_x, tile_y, lod)
+            .map_err(|message| HoverFfiError::Runtime { message })?;
+
+        let cals: Vec<munin::FaceCalibration> = calibrations
+            .into_iter()
+            .map(|f| munin::FaceCalibration {
+                index: f.index,
+                fov_s_deg: f.fov_s_deg,
+                fov_h_deg: f.fov_h_deg,
+                cy_deg: f.cy_deg,
+                yaw_deg: f.yaw_deg,
+                pitch_deg: f.pitch_deg,
+                roll_deg: f.roll_deg,
+            })
+            .collect();
+        let target_frame = flyover::EnuFrame::from_lla(anchor_lat, anchor_lon, anchor_alt_m);
+        let face_refs: Vec<(u32, u32, u32, &[u8])> = faces
+            .iter()
+            .map(|f| (f.face, f.width, f.height, f.rgba_bytes.as_slice()))
+            .collect();
+        let (pts, cols) =
+            mesh.sample_surface_points_in_frame(&face_refs, &cals, &target_frame, max_dist_m);
+
+        let eye = target_frame.lla_to_enu(mesh.pose.lat, mesh.pose.lon, mesh.pose.alt);
+        let mut points_enu_bytes = Vec::with_capacity(pts.len() * 12);
+        for p in &pts {
+            points_enu_bytes.extend_from_slice(&p[0].to_le_bytes());
+            points_enu_bytes.extend_from_slice(&p[1].to_le_bytes());
+            points_enu_bytes.extend_from_slice(&p[2].to_le_bytes());
+        }
+        let mut points_rgb_bytes = Vec::with_capacity(cols.len() * 3);
+        for c in &cols {
+            points_rgb_bytes.extend_from_slice(c);
+        }
+        let ffi_faces = faces
+            .into_iter()
+            .map(|f| FfiMuninDecodedFace {
+                face: f.face,
+                lod: f.lod,
+                width: f.width,
+                height: f.height,
+                rgba_bytes: f.rgba_bytes,
+                from_cache: f.from_cache,
+            })
+            .collect();
+
+        Ok(FfiMuninSplatBundle {
+            pano_id: mesh.pose.pano_id,
+            lat: mesh.pose.lat,
+            lon: mesh.pose.lon,
+            alt_wgs84_m: mesh.pose.alt,
+            eye_enu: FfiEnuPoint {
+                east: eye[0],
+                north: eye[1],
+                up: eye[2],
+            },
+            faces: ffi_faces,
+            points_enu_bytes,
+            points_rgb_bytes,
+            point_count: pts.len() as u32,
+        })
     }
 }
 

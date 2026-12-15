@@ -433,6 +433,55 @@ fragment float4 photo_overlay_fragment(
     float3 col = photoTex.sample(s, uv).rgb;
     return float4(col, pu.alphaMeta.x);
 }
+
+// ---------------- 3D Gaussian Splat Z-Composite Pass ----------------
+
+struct SplatCompositeUniforms {
+    float4 meta; // x = alphaScale, y = nearZ, z = farZ, w = standalone (0=Z-composite over Flyover, 1=standalone)
+    float4 split; // x = splitX (0..1; pixels right of splitX show Flyover when splitEnabled > 0.5), y = splitEnabled
+};
+
+struct SplatCompositeOut {
+    float4 color [[color(0)]];
+    float  depth [[depth(any)]];
+};
+
+fragment SplatCompositeOut splat_composite_fragment(
+    SkyOut in [[stage_in]],
+    constant SplatCompositeUniforms& su [[buffer(0)]],
+    texture2d<float> splatColorTex [[texture(0)]],
+    texture2d<float> splatDepthTex [[texture(1)]],
+    sampler s [[sampler(0)]]
+) {
+    float2 uv = float2(in.ndc.x * 0.5 + 0.5, 0.5 - in.ndc.y * 0.5);
+    if (su.split.y > 0.5 && uv.x > su.split.x) {
+        discard_fragment();
+    }
+    float4 sc = splatColorTex.sample(s, uv);
+    float zCam = splatDepthTex.sample(s, uv).r;
+
+    SplatCompositeOut o;
+    if (su.meta.w > 0.5) {
+        // Standalone photorealistic 3DGS + fitted Look Around sky dome
+        o.color = float4(sc.rgb, 1.0);
+        o.depth = 0.0001;
+        return o;
+    }
+
+    // Premultiplied foreground 3DGS blended smoothly with Z-depth against Flyover 3D skyline
+    if (sc.a < 0.01 || zCam <= 0.05) {
+        discard_fragment();
+    }
+    float nearZ = su.meta.y;
+    float farZ  = su.meta.z;
+    // Match perspectiveMetal NDC depth: far/(far-near) - (near*far)/((far-near)*zCam)
+    // Slight front bias (-1.5 m) so trained crisp 3DGS street facades cleanly win over coarse Flyover walls
+    float zBiased = max(nearZ + 0.05, zCam - 1.5);
+    float ndcZ = (farZ / (farZ - nearZ)) - (nearZ * farZ) / ((farZ - nearZ) * zBiased);
+    o.color = float4(sc.rgb * su.meta.x, sc.a * su.meta.x);
+    o.depth = clamp(ndcZ, 0.0, 0.9999);
+    return o;
+}
 """
 
 private struct SceneUniforms {
@@ -482,6 +531,11 @@ private struct PhotoOverlayUniforms {
     var alphaMeta: SIMD4<Float>
 }
 
+private struct SplatCompositeUniforms {
+    var meta: SIMD4<Float>
+    var split: SIMD4<Float>
+}
+
 private struct GPUSubmesh {
     let materialIndex: UInt32
     let posBuffer: MTLBuffer
@@ -508,6 +562,10 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
     private let orbPipeline: MTLRenderPipelineState
     private let streetPanoPipeline: MTLRenderPipelineState
     private let photoOverlayPipeline: MTLRenderPipelineState
+    private let splatCompositePipeline: MTLRenderPipelineState
+
+    /// Shared native Metal 3D Gaussian Splatting engine (rendering & GPU training).
+    let splatEngine: GaussianSplatEngine?
 
     private let skyDepthState: MTLDepthStencilState
     private let meshDepthState: MTLDepthStencilState
@@ -556,6 +614,18 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
     var queryPhotoTexture: MTLTexture?
     var queryPhotoAspect: Float = 1.5
     var queryPhotoAlpha: Float = 0.0
+
+    // Live 3D Gaussian Splatting display & seamless Street-to-Sky Free-Fly state
+    var showGaussianSplat: Bool = true
+    var splatStandaloneMode: Bool = false
+    var splatBlendAlpha: Float = 1.0
+    var splatSplitEnabled: Bool = false
+    var splatSplitPosition: Float = 0.55
+    var freeFlyActive: Bool = false
+    var heldMoveKeys: Set<String> = []
+    var shiftBoostHeld: Bool = false
+    var freeFlyVelocity: SIMD3<Float> = .zero
+    private var cachedSplatTextures: (color: MTLTexture, depth: MTLTexture)?
 
     init?(device: MTLDevice) {
         self.device = device
@@ -638,10 +708,23 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
             photoDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
             photoDesc.depthAttachmentPixelFormat = .depth32Float
             self.photoOverlayPipeline = try device.makeRenderPipelineState(descriptor: photoDesc)
+
+            let splatDesc = MTLRenderPipelineDescriptor()
+            splatDesc.vertexFunction = lib.makeFunction(name: "sky_vertex")
+            splatDesc.fragmentFunction = lib.makeFunction(name: "splat_composite_fragment")
+            splatDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
+            splatDesc.colorAttachments[0].isBlendingEnabled = true
+            splatDesc.colorAttachments[0].rgbBlendOperation = .add
+            splatDesc.colorAttachments[0].sourceRGBBlendFactor = .one // premultiplied foreground splat color
+            splatDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+            splatDesc.depthAttachmentPixelFormat = .depth32Float
+            self.splatCompositePipeline = try device.makeRenderPipelineState(descriptor: splatDesc)
         } catch {
             NSLog("FlyoverMetalRenderer shader compile failed: \(error)")
             return nil
         }
+
+        self.splatEngine = GaussianSplatEngine(device: device)
 
         let skyD = MTLDepthStencilDescriptor()
         skyD.depthCompareFunction = .always
@@ -1050,6 +1133,21 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
 
         if gbuffer { return }
 
+        // 2.5. Native 3D Gaussian Splat Z-composite pass (photorealistic street-to-sky block fused with Flyover skyline)
+        if includeOverlays, showGaussianSplat, splatBlendAlpha > 0.01, let splatTex = cachedSplatTextures {
+            var su = SplatCompositeUniforms(
+                meta: SIMD4<Float>(splatBlendAlpha, 0.8, 12_000.0, splatStandaloneMode ? 1.0 : 0.0),
+                split: SIMD4<Float>(splatSplitPosition, splatSplitEnabled ? 1.0 : 0.0, 0, 0)
+            )
+            encoder.setRenderPipelineState(splatCompositePipeline)
+            encoder.setDepthStencilState(splatStandaloneMode ? skyDepthState : meshDepthState)
+            encoder.setFragmentBytes(&su, length: MemoryLayout<SplatCompositeUniforms>.stride, index: 0)
+            encoder.setFragmentTexture(splatTex.color, index: 0)
+            encoder.setFragmentTexture(splatTex.depth, index: 1)
+            encoder.setFragmentSamplerState(linearSampler, index: 0)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        }
+
         // 3. Optional Edgebreaker wireframe overlay pass
         if mode == .wireframe {
             encoder.setRenderPipelineState(wirePipeline)
@@ -1153,16 +1251,65 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
         let dt = Float(min(max(now - lastFrameTime, 1.0 / 240.0), 0.1))
         lastFrameTime = now
 
-        if autoOrbit && freeCameraPose == nil {
-            targetYawDeg += 8.0 * dt
-            if targetYawDeg > 360 { targetYawDeg -= 360 }
+        // Smooth continuous 6-DoF Street-to-Sky Free-Fly physics (1.7 m sidewalk <-> 1,000 m bird's-eye!)
+        if freeFlyActive, var free = freeCameraPose {
+            var moveDir = SIMD3<Float>(0, 0, 0)
+            if heldMoveKeys.contains("w") || heldMoveKeys.contains("up") { moveDir += free.forward }
+            if heldMoveKeys.contains("s") || heldMoveKeys.contains("down") { moveDir -= free.forward }
+            if heldMoveKeys.contains("d") || heldMoveKeys.contains("right") { moveDir += free.right }
+            if heldMoveKeys.contains("a") || heldMoveKeys.contains("left") { moveDir -= free.right }
+            if heldMoveKeys.contains("e") || heldMoveKeys.contains(" ") { moveDir += SIMD3<Float>(0, 0, 1) }
+            if heldMoveKeys.contains("q") || heldMoveKeys.contains("c") { moveDir -= SIMD3<Float>(0, 0, 1) }
+
+            let altAboveGround = max(0.0, free.eye.z - minUpMeters)
+            let baseSpeed = max(5.5, min(160.0, 6.5 + altAboveGround * 0.42))
+            let targetSpeed = shiftBoostHeld ? (baseSpeed * 3.0) : baseSpeed
+            let targetVel = (length(moveDir) > 1e-4) ? (normalize(moveDir) * targetSpeed) : .zero
+            let accel = 1.0 - exp(-dt * 12.0)
+            freeFlyVelocity += (targetVel - freeFlyVelocity) * accel
+            if length(freeFlyVelocity) > 0.02 {
+                free.eye += freeFlyVelocity * dt
+                free.eye.z = max(minUpMeters - 25.0, min(minUpMeters + 2200.0, free.eye.z))
+                freeCameraPose = free
+            }
+        } else {
+            freeFlyVelocity = .zero
+            if autoOrbit && freeCameraPose == nil {
+                targetYawDeg += 8.0 * dt
+                if targetYawDeg > 360 { targetYawDeg -= 360 }
+            }
+            let alpha = 1.0 - exp(-dt * 18.0)
+            smoothYawDeg += (targetYawDeg - smoothYawDeg) * alpha
+            smoothPitchDeg += (targetPitchDeg - smoothPitchDeg) * alpha
+            smoothDistance += (targetDistance - smoothDistance) * alpha
+            smoothFocusEnu += (targetFocusEnu - smoothFocusEnu) * alpha
         }
 
-        let alpha = 1.0 - exp(-dt * 18.0)
-        smoothYawDeg += (targetYawDeg - smoothYawDeg) * alpha
-        smoothPitchDeg += (targetPitchDeg - smoothPitchDeg) * alpha
-        smoothDistance += (targetDistance - smoothDistance) * alpha
-        smoothFocusEnu += (targetFocusEnu - smoothFocusEnu) * alpha
+        let sz = view.drawableSize
+        let pose = currentEffectiveCameraPose()
+
+        // Render 3D Gaussian Splats on GPU compute queue right before main pass (locked 60-120 FPS!)
+        if showGaussianSplat, splatBlendAlpha > 0.01, let gs = splatEngine, gs.gaussianCount > 0 {
+            let maxDim: Float = 1152.0
+            let aspect = max(0.2, Float(sz.width) / max(Float(sz.height), 1.0))
+            let gsW: Int
+            let gsH: Int
+            if aspect >= 1.0 {
+                gsW = max(256, min(Int(sz.width), Int(maxDim)) & ~15)
+                gsH = max(160, Int(round(Float(gsW) / aspect)) & ~15)
+            } else {
+                gsH = max(256, min(Int(sz.height), Int(maxDim)) & ~15)
+                gsW = max(160, Int(round(Float(gsH) * aspect)) & ~15)
+            }
+            cachedSplatTextures = gs.renderForDisplay(
+                pose: pose,
+                width: gsW,
+                height: gsH,
+                compositeWithFlyover: !splatStandaloneMode
+            )
+        } else {
+            cachedSplatTextures = nil
+        }
 
         guard let pass = view.currentRenderPassDescriptor,
               let drawable = view.currentDrawable,
@@ -1171,12 +1318,80 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
             return
         }
 
-        let sz = view.drawableSize
-        let pose = currentEffectiveCameraPose()
         encodeScene(encoder: encoder, pose: pose, width: Float(sz.width), height: Float(sz.height), gbuffer: false)
         encoder.endEncoding()
         cmdBuf.present(drawable)
         cmdBuf.commit()
+    }
+
+    /// Render a single undistorted pinhole perspective view directly from a Look Around 6-face panorama
+    /// using our exact `streetPanoPipeline` shader (zero coordinate drift against Flyover 3D!).
+    func renderStreetPanoPinhole(
+        pano: ActiveStreetPano,
+        pose: FreeCameraPose,
+        width: Int,
+        height: Int
+    ) -> Data? {
+        let colorDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false
+        )
+        colorDesc.usage = [.renderTarget, .shaderRead]
+        colorDesc.storageMode = .managed
+
+        let depthDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .depth32Float, width: width, height: height, mipmapped: false
+        )
+        depthDesc.usage = .renderTarget
+        depthDesc.storageMode = .private
+
+        guard let colorTex = device.makeTexture(descriptor: colorDesc),
+              let depthTex = device.makeTexture(descriptor: depthDesc),
+              let cmdBuf = commandQueue.makeCommandBuffer() else {
+            return nil
+        }
+
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = colorTex
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.45, green: 0.65, blue: 0.88, alpha: 1.0)
+        pass.depthAttachment.texture = depthTex
+        pass.depthAttachment.loadAction = .clear
+        pass.depthAttachment.storeAction = .dontCare
+        pass.depthAttachment.clearDepth = 1.0
+
+        guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: pass) else { return nil }
+        let aspect = Float(width) / max(Float(height), 1.0)
+        let (_, invVp) = computeMatrices(pose: pose, aspect: aspect)
+        var pu = buildStreetPanoUniforms(pano: pano, invViewProj: invVp, alpha: 1.0)
+        enc.setRenderPipelineState(streetPanoPipeline)
+        enc.setDepthStencilState(skyDepthState)
+        enc.setFragmentBytes(&pu, length: MemoryLayout<StreetPanoUniforms>.stride, index: 0)
+        for i in 0..<6 {
+            let tex = (i < pano.textures.count ? pano.textures[i] : nil) ?? fallbackTexture
+            enc.setFragmentTexture(tex, index: i)
+        }
+        enc.setFragmentSamplerState(linearSampler, index: 0)
+        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        enc.endEncoding()
+
+        if let blit = cmdBuf.makeBlitCommandEncoder() {
+            blit.synchronize(resource: colorTex)
+            blit.endEncoding()
+        }
+        cmdBuf.commit()
+        cmdBuf.waitUntilCompleted()
+
+        var bgra = [UInt8](repeating: 0, count: width * height * 4)
+        colorTex.getBytes(&bgra, bytesPerRow: width * 4, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+        var rgba = [UInt8](repeating: 255, count: bgra.count)
+        for i in stride(from: 0, to: bgra.count, by: 4) {
+            rgba[i]     = bgra[i + 2]
+            rgba[i + 1] = bgra[i + 1]
+            rgba[i + 2] = bgra[i]
+            rgba[i + 3] = 255
+        }
+        return Data(rgba)
     }
 
     /// Dual-target offscreen Metal render returning BOTH RGB and exact per-pixel ENU World-XYZ (`rgba32Float`).
@@ -1339,6 +1554,16 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
             throw NSError(domain: "Flyover3D", code: 2)
         }
         let pose = poseOverride ?? currentEffectiveCameraPose()
+        if includeOverlays, showGaussianSplat, splatBlendAlpha > 0.01, let gs = splatEngine, gs.gaussianCount > 0 {
+            cachedSplatTextures = gs.renderForDisplay(
+                pose: pose,
+                width: width,
+                height: height,
+                compositeWithFlyover: !splatStandaloneMode
+            )
+        } else {
+            cachedSplatTextures = nil
+        }
         encodeScene(
             encoder: enc,
             pose: pose,
@@ -1432,21 +1657,27 @@ final class FlyoverMTKView: MTKView {
     private var lastDrag: NSPoint?
     private var dragDownPoint: NSPoint?
     private var didDrag: Bool = false
-    private var keyMonitor: Any?
+    private var keyDownMonitor: Any?
+    private var keyUpMonitor: Any?
+    private var flagsMonitor: Any?
 
     override var acceptsFirstResponder: Bool { true }
 
     deinit {
-        if let keyMonitor {
-            NSEvent.removeMonitor(keyMonitor)
-        }
+        removeKeyMonitors()
+    }
+
+    private func removeKeyMonitors() {
+        if let m = keyDownMonitor { NSEvent.removeMonitor(m); keyDownMonitor = nil }
+        if let m = keyUpMonitor { NSEvent.removeMonitor(m); keyUpMonitor = nil }
+        if let m = flagsMonitor { NSEvent.removeMonitor(m); flagsMonitor = nil }
     }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         super.viewWillMove(toWindow: newWindow)
-        if newWindow == nil, let keyMonitor {
-            NSEvent.removeMonitor(keyMonitor)
-            self.keyMonitor = nil
+        if newWindow == nil {
+            removeKeyMonitors()
+            flyoverRenderer?.heldMoveKeys.removeAll()
         }
     }
 
@@ -1457,12 +1688,11 @@ final class FlyoverMTKView: MTKView {
             guard let self, let win else { return }
             win.makeFirstResponder(self)
         }
-        if keyMonitor == nil {
-            keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        if keyDownMonitor == nil {
+            keyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 guard let self, let myWindow = self.window, event.window === myWindow else {
                     return event
                 }
-                // Let text fields / Cmd / Ctrl / Option shortcuts pass through untouched
                 if myWindow.firstResponder is NSTextView {
                     return event
                 }
@@ -1473,6 +1703,36 @@ final class FlyoverMTKView: MTKView {
                 return self.handleShortcutKey(event) ? nil : event
             }
         }
+        if keyUpMonitor == nil {
+            keyUpMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { [weak self] event in
+                guard let self, let renderer = self.flyoverRenderer else { return event }
+                if let token = Self.movementKeyToken(event) {
+                    renderer.heldMoveKeys.remove(token)
+                }
+                return event
+            }
+        }
+        if flagsMonitor == nil {
+            flagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+                self?.flyoverRenderer?.shiftBoostHeld = event.modifierFlags.contains(.shift)
+                return event
+            }
+        }
+    }
+
+    private static func movementKeyToken(_ event: NSEvent) -> String? {
+        switch event.keyCode {
+        case 126: return "up"
+        case 125: return "down"
+        case 123: return "left"
+        case 124: return "right"
+        default: break
+        }
+        let ch = event.charactersIgnoringModifiers?.lowercased() ?? ""
+        if ["w", "a", "s", "d", "q", "e", "c", " "].contains(ch) {
+            return ch
+        }
+        return nil
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -1535,15 +1795,26 @@ final class FlyoverMTKView: MTKView {
             didDrag = true
         }
 
-        // In Street View / Free Camera mode: drag rotates head smoothly in 360°
+        // In Street View / Free-Fly / Localized Camera mode: drag rotates head smoothly in 360°
         if let free = renderer.freeCameraPose {
+            if forcePan && renderer.freeFlyActive {
+                let altAbove = max(0.0, free.eye.z - renderer.minUpMeters)
+                let panScale = max(0.08, min(1.8, 0.08 + altAbove * 0.004))
+                var moved = free
+                moved.eye -= free.right * (dx * panScale)
+                moved.eye -= free.up * (dy * panScale)
+                renderer.freeCameraPose = moved
+                return
+            }
             let newYaw = free.yawDeg - dx * 0.25
-            let newPitch = max(-75.0, min(80.0, free.pitchDeg - dy * 0.22))
+            let newPitch = max(-85.0, min(85.0, free.pitchDeg - dy * 0.22))
             let updated = FreeCameraPose.fromYawPitchRoll(
                 eye: free.eye, yawDeg: newYaw, pitchDeg: newPitch, fovYDeg: free.fovYDeg
             )
             renderer.freeCameraPose = updated
-            store.freeCameraPose = updated
+            if !renderer.freeFlyActive {
+                store.freeCameraPose = updated
+            }
             return
         }
 
@@ -1564,6 +1835,16 @@ final class FlyoverMTKView: MTKView {
     override func scrollWheel(with event: NSEvent) {
         guard let renderer = flyoverRenderer, let store else { return }
         if var free = renderer.freeCameraPose {
+            if renderer.freeFlyActive && !event.modifierFlags.contains(.option) {
+                // In Street-to-Sky Free-Fly mode: scroll glides smoothly forward/backward along gaze!
+                let altAbove = max(0.0, free.eye.z - renderer.minUpMeters)
+                let stepScale = max(0.25, min(6.0, 0.35 + altAbove * 0.025))
+                let delta = Float(event.scrollingDeltaY) * (event.hasPreciseScrollingDeltas ? 0.14 : 1.1)
+                free.eye += free.forward * (delta * stepScale)
+                free.eye.z = max(renderer.minUpMeters - 25.0, min(renderer.minUpMeters + 2200.0, free.eye.z))
+                renderer.freeCameraPose = free
+                return
+            }
             // Scroll adjusts FOV in street/localized mode; scrolling far out exits back to aerial!
             let delta = Float(event.scrollingDeltaY) * (event.hasPreciseScrollingDeltas ? 0.12 : 1.0)
             let nextFov = free.fovYDeg - delta
@@ -1573,11 +1854,13 @@ final class FlyoverMTKView: MTKView {
             }
             free.fovYDeg = max(20.0, min(88.0, nextFov))
             renderer.freeCameraPose = free
-            store.freeCameraPose = free
+            if !renderer.freeFlyActive {
+                store.freeCameraPose = free
+            }
             return
         }
         let factor = exp(-Float(event.scrollingDeltaY) * (event.hasPreciseScrollingDeltas ? 0.008 : 0.06))
-        renderer.targetDistance = max(30.0, min(5000.0, renderer.targetDistance * factor))
+        renderer.targetDistance = max(12.0, min(5000.0, renderer.targetDistance * factor))
         syncBackToStore()
     }
 
@@ -1603,9 +1886,14 @@ final class FlyoverMTKView: MTKView {
     @discardableResult
     private func handleShortcutKey(_ event: NSEvent) -> Bool {
         guard let renderer = flyoverRenderer, let store else { return false }
-        if event.keyCode == 53 { // Escape exits street view / localization overlay
+        if event.keyCode == 53 { // Escape exits street view / free-fly / localization overlay
+            renderer.heldMoveKeys.removeAll()
             if store.activeStreetPano != nil {
                 store.exitStreetView()
+                return true
+            }
+            if store.freeFlyMode {
+                store.exitFreeFlyMode()
                 return true
             }
             if store.freeCameraPose != nil {
@@ -1619,6 +1907,14 @@ final class FlyoverMTKView: MTKView {
             }
             return false
         }
+
+        // Smooth held-key 6-DoF movement when Free-Fly is active!
+        if renderer.freeFlyActive, let moveTok = Self.movementKeyToken(event) {
+            renderer.heldMoveKeys.insert(moveTok)
+            renderer.shiftBoostHeld = event.modifierFlags.contains(.shift)
+            return true
+        }
+
         let ch = event.charactersIgnoringModifiers?.lowercased() ?? ""
         let yaw = renderer.targetYawDeg * .pi / 180.0
         let fwd = SIMD3<Float>(sin(yaw), cos(yaw), 0)
@@ -1626,6 +1922,13 @@ final class FlyoverMTKView: MTKView {
         let step = max(8.0, renderer.targetDistance * 0.09)
 
         switch ch {
+        case "f":
+            renderer.heldMoveKeys.removeAll()
+            store.toggleFreeFlyMode()
+            return true
+        case "g":
+            store.toggleGaussianSplatDisplay()
+            return true
         case "w":
             renderer.targetFocusEnu += fwd * step
         case "s":
@@ -1639,6 +1942,8 @@ final class FlyoverMTKView: MTKView {
         case "q":
             renderer.targetFocusEnu.z = max(-20, renderer.targetFocusEnu.z - step * 0.5)
         case "r":
+            renderer.heldMoveKeys.removeAll()
+            store.exitFreeFlyMode()
             store.exitStreetView()
             store.clearLocalizationOverlay()
             store.resetCamera()
@@ -1690,6 +1995,7 @@ struct FlyoverMetalViewport: NSViewRepresentable {
         var lastAnchorLat: Double = .nan
         var lastAnchorLon: Double = .nan
         var lastPhotoRevision: UInt64 = 0
+        var lastFreeCameraRev: UInt64 = 0
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -1732,7 +2038,16 @@ struct FlyoverMetalViewport: NSViewRepresentable {
         renderer.showStreetNodes = store.showStreetNodes
         renderer.sunAzimuthDeg = store.sunAzimuthDeg
         renderer.sunElevationDeg = store.sunElevationDeg
-        renderer.freeCameraPose = store.freeCameraPose
+        renderer.freeFlyActive = store.freeFlyMode
+        renderer.showGaussianSplat = store.showGaussianSplat
+        renderer.splatStandaloneMode = store.splatStandaloneMode
+        renderer.splatBlendAlpha = store.splatBlendAlpha
+        renderer.splatSplitEnabled = store.splatSplitEnabled
+        renderer.splatSplitPosition = store.splatSplitPosition
+        if context.coordinator.lastFreeCameraRev != store.freeCameraRevision {
+            context.coordinator.lastFreeCameraRev = store.freeCameraRevision
+            renderer.freeCameraPose = store.freeCameraPose
+        }
         renderer.activeStreetPano = store.activeStreetPano
         renderer.streetOverlayAlpha = store.streetOverlayAlpha
         renderer.queryPhotoAlpha = store.queryPhotoOverlayAlpha

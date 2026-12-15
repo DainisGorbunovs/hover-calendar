@@ -50,9 +50,19 @@ struct FlyoverContentView: View {
                                 .padding(.top, 10)
                         }
                         Spacer()
+                        if store.showSplatPanel {
+                            gaussianSplatDrawer
+                                .padding(.trailing, 14)
+                                .padding(.top, 10)
+                        }
                     }
 
                     Spacer()
+
+                    if store.freeFlyMode {
+                        freeFlyBar
+                            .padding(.bottom, 8)
+                    }
 
                     if store.activeStreetPano != nil || store.streetLoadingStatus != nil {
                         streetViewBar
@@ -215,6 +225,20 @@ struct FlyoverContentView: View {
                 // Action icon buttons
                 HStack(spacing: 4) {
                     iconButton(
+                        systemName: "sparkles",
+                        active: store.showSplatPanel || store.isBakingSplat || (store.showGaussianSplat && store.splatGaussianCount > 0),
+                        help: "Photorealistic 3D Gaussian Splatting (Look Around + Flyover GPU Bake & Viewer, G)"
+                    ) {
+                        store.showSplatPanel.toggle()
+                    }
+                    iconButton(
+                        systemName: "paperplane.fill",
+                        active: store.freeFlyMode,
+                        help: "Continuous Street-to-Sky Free-Fly Camera (F) — WASD + E/Q + Scroll"
+                    ) {
+                        store.toggleFreeFlyMode()
+                    }
+                    iconButton(
                         systemName: "camera.viewfinder",
                         active: store.showLocatePanel,
                         help: "6-DoF Locate Photo (Vision + World-XYZ RANSAC PnP)"
@@ -257,6 +281,41 @@ struct FlyoverContentView: View {
 
             // Detail Zoom & Grid Radius row
             HStack(spacing: 6) {
+                Button {
+                    if store.splatGaussianCount > 0 && !store.isBakingSplat {
+                        store.showSplatPanel.toggle()
+                    } else if !store.isBakingSplat {
+                        store.bakePhotorealistic3DGSBlock(highQuality: false)
+                    } else {
+                        store.showSplatPanel = true
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        if store.isBakingSplat {
+                            ProgressView().controlSize(.small).scaleEffect(0.65)
+                            Text(String(format: "Baking 3DGS %.0f%%", store.splatBakeProgress * 100))
+                        } else if store.splatGaussianCount > 0 {
+                            Image(systemName: "sparkles")
+                            Text(String(format: "3DGS · %.1f dB", store.splatPsnrDb))
+                        } else {
+                            Image(systemName: "sparkles")
+                            Text("Bake 3DGS")
+                        }
+                    }
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(store.splatGaussianCount > 0 ? .black : Color(red: 0.78, green: 0.62, blue: 1.0))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4.5)
+                    .background(
+                        store.splatGaussianCount > 0
+                            ? AnyShapeStyle(Color(red: 0.74, green: 0.56, blue: 1.0))
+                            : AnyShapeStyle(.ultraThinMaterial),
+                        in: Capsule()
+                    )
+                    .overlay(Capsule().strokeBorder(Color(red: 0.74, green: 0.56, blue: 1.0).opacity(0.5), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+
                 if !store.streetNodes.isEmpty && store.activeStreetPano == nil {
                     Button {
                         store.enterNearestStreetNode()
@@ -327,6 +386,222 @@ struct FlyoverContentView: View {
                 .overlay(Capsule().strokeBorder(.white.opacity(0.12), lineWidth: 1))
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Continuous Street-to-Sky Free-Fly HUD Bar & Photorealistic 3DGS Drawer
+    // -----------------------------------------------------------------------
+
+    private var freeFlyBar: some View {
+        HStack(spacing: 10) {
+            Label("Street ↔ Sky Free-Fly", systemImage: "paperplane.fill")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(.cyan)
+
+            Button {
+                store.flyToStreetLevel()
+            } label: {
+                Label("Street", systemImage: "figure.walk")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(.white.opacity(0.14), in: Capsule())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                store.flyToBirdsEye()
+            } label: {
+                Label("Bird's-Eye", systemImage: "airplane")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(.white.opacity(0.14), in: Capsule())
+            }
+            .buttonStyle(.plain)
+
+            Text("WASD move · E/Space ↑ · Q/C ↓ · Drag look · Scroll glide · Shift 3×")
+                .font(.system(size: 10))
+                .foregroundStyle(.white.opacity(0.68))
+
+            Button {
+                store.exitFreeFlyMode()
+            } label: {
+                Text("Orbit")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Color.white, in: Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .background(.ultraThinMaterial.opacity(0.95), in: Capsule())
+        .overlay(Capsule().strokeBorder(.cyan.opacity(0.45), lineWidth: 1))
+    }
+
+    private var gaussianSplatDrawer: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Photorealistic 3D Gaussian Splat", systemImage: "sparkles")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                Spacer()
+                Button {
+                    store.showSplatPanel = false
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.white.opacity(0.6))
+                }
+                .buttonStyle(.plain)
+            }
+
+            Text("Fuses same-day Apple Look Around street photos (MCP4 + HEIC) with Flyover aerial views into a native Metal 3DGS model you can fly through from sidewalk to bird's-eye.")
+                .font(.system(size: 10))
+                .foregroundStyle(.white.opacity(0.7))
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 6) {
+                if store.isBakingSplat {
+                    Button {
+                        store.cancelSplatBake()
+                    } label: {
+                        Label("Cancel", systemImage: "stop.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.red.opacity(0.85), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Button {
+                        store.bakePhotorealistic3DGSBlock(highQuality: false)
+                    } label: {
+                        Label("Bake Fast (~40s)", systemImage: "bolt.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color(red: 0.74, green: 0.56, blue: 1.0), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        store.bakePhotorealistic3DGSBlock(highQuality: true)
+                    } label: {
+                        Label("HQ Ultra", systemImage: "wand.and.stars")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.white.opacity(0.16), in: Capsule())
+                            .overlay(Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if store.isBakingSplat {
+                ProgressView(value: store.splatBakeProgress)
+                    .tint(Color(red: 0.74, green: 0.56, blue: 1.0))
+            }
+
+            if let status = store.splatStatus {
+                Text(status)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.86))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if store.splatGaussianCount > 0 {
+                Divider().background(.white.opacity(0.15))
+
+                HStack(spacing: 6) {
+                    Button {
+                        store.flyToStreetLevel()
+                    } label: {
+                        Label("Fly Street", systemImage: "figure.walk")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4.5)
+                            .background(Color.cyan, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        store.flyToBirdsEye()
+                    } label: {
+                        Label("Bird's-Eye", systemImage: "airplane")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4.5)
+                            .background(.white.opacity(0.16), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+
+                    Button {
+                        store.exportTrainedSplatPLY()
+                    } label: {
+                        Label(".ply", systemImage: "square.and.arrow.down")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.9))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4.5)
+                            .background(.white.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Toggle(isOn: $store.showGaussianSplat) {
+                    Text("Show 3D Gaussian Splats (G)")
+                        .font(.system(size: 10.5))
+                }
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+
+                Toggle(isOn: $store.splatStandaloneMode) {
+                    Text("Pure 3DGS + Look Around Sky (hide mesh)")
+                        .font(.system(size: 10.5))
+                }
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+
+                Toggle(isOn: $store.splatSplitEnabled) {
+                    Text("Split Compare (3DGS | Raw Flyover)")
+                        .font(.system(size: 10.5))
+                }
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+
+                if store.splatSplitEnabled {
+                    HStack(spacing: 6) {
+                        Text("Split")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.white.opacity(0.7))
+                        Slider(value: Binding(
+                            get: { Double(store.splatSplitPosition) },
+                            set: { store.splatSplitPosition = Float($0) }
+                        ), in: 0.05...0.95)
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .frame(width: 300)
+        .background(.ultraThinMaterial.opacity(0.95), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color(red: 0.74, green: 0.56, blue: 1.0).opacity(0.35), lineWidth: 1)
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -621,7 +896,7 @@ struct FlyoverContentView: View {
             .background(.ultraThinMaterial.opacity(0.85), in: Capsule())
             .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 1))
 
-            Text("Drag: Orbit · Shift/Right-Drag: Pan · Scroll/Pinch: Zoom · Click Street Orb: Look Around · L: Street Orbs · 1–4: Mode · H: h-Slice · Esc: Back")
+            Text("F: Free-Fly (Street↔Sky) · G: 3DGS · L: Street Orbs · Drag: Look/Orbit · Scroll: Zoom/Glide · 1–4: Mode · H: h-Slice · Esc: Back")
                 .font(.system(size: 10))
                 .foregroundStyle(.white.opacity(0.58))
                 .padding(.horizontal, 10)
