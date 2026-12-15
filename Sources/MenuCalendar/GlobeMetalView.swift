@@ -101,9 +101,11 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
         let device: MTLDevice
         let queue: MTLCommandQueue
         let pipeline: MTLRenderPipelineState
+        let borderPipeline: MTLRenderPipelineState
         let day: MTLTexture
         let night: MTLTexture
-        let borders: MTLTexture
+        let borderVertices: MTLBuffer?
+        let borderVertexCount: Int
         let clouds: MTLTexture
         let emptyWeather: MTLTexture
         let colorRamps: MTLTexture
@@ -146,6 +148,18 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
                 descriptor.fragmentFunction = library.makeFunction(name: "globeFragment")
                 descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm_srgb
 
+                let borderDesc = MTLRenderPipelineDescriptor()
+                borderDesc.vertexFunction = library.makeFunction(name: "borderVertex")
+                borderDesc.fragmentFunction = library.makeFunction(name: "borderFragment")
+                borderDesc.colorAttachments[0].pixelFormat = .bgra8Unorm_srgb
+                borderDesc.colorAttachments[0].isBlendingEnabled = true
+                borderDesc.colorAttachments[0].rgbBlendOperation = .add
+                borderDesc.colorAttachments[0].alphaBlendOperation = .add
+                borderDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+                borderDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+                borderDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+                borderDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+
                 let fade = MTLRenderPipelineDescriptor()
                 fade.vertexFunction = library.makeFunction(name: "trailFadeVertex")
                 fade.fragmentFunction = library.makeFunction(name: "trailFadeFragment")
@@ -161,10 +175,13 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
                 ]
                 let lines = dayURL.deletingLastPathComponent().deletingLastPathComponent()
                     .appendingPathComponent("WeatherBoundaries.geojson")
-                borders = Self.borderTexture(device: device, queue: queue, url: lines) ?? emptyTrail
+                let vectorBorders = Self.borderGeometry(device: device, url: lines)
+                borderVertices = vectorBorders?.buffer
+                borderVertexCount = vectorBorders?.count ?? 0
                 self.device = device
                 self.queue = queue
                 pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
+                borderPipeline = try device.makeRenderPipelineState(descriptor: borderDesc)
                 trailFadePipeline = try device.makeRenderPipelineState(descriptor: fade)
                 particlePipeline = try device.makeRenderPipelineState(descriptor: particles)
                 day = try loader.newTexture(URL: dayURL, options: options)
@@ -178,46 +195,51 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
             }
         }
 
-        /// Rasterize the bundled geographic lines once off the main thread;
-        /// the same spherical texture coordinates keep them attached while orbiting.
-        private static func borderTexture(device: MTLDevice, queue: MTLCommandQueue, url: URL) -> MTLTexture? {
+        /// Build a static 3D unit-sphere vector line buffer from the bundled GeoJSON
+        /// coastlines and country borders so they stay razor-sharp at every zoom level.
+        private static func borderGeometry(device: MTLDevice, url: URL) -> (buffer: MTLBuffer, count: Int)? {
             guard let data = try? Data(contentsOf: url),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let features = json["features"] as? [[String: Any]] else { return nil }
-            let width = 4096, height = 2048
-            guard let texture = device.makeTexture(descriptor: .texture2DDescriptor(
-                pixelFormat: .r8Unorm, width: width, height: height, mipmapped: true)),
-                  let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
-                                      bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0),
-                  let bytes = ctx.data else { return nil }
-            ctx.setFillColor(gray: 0, alpha: 1)
-            ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
-            ctx.setLineWidth(1.35)
-            ctx.setLineJoin(.round)
+            var vertices: [SIMD4<Float>] = []
+            vertices.reserveCapacity(96_000)
+            let rad = Double.pi / 180.0
             for feature in features {
                 guard let geometry = feature["geometry"] as? [String: Any],
                       let lines = geometry["coordinates"] as? [[[Double]]] else { continue }
-                ctx.setStrokeColor(gray: feature["id"] as? String == "coastline" ? 1 : 0.72, alpha: 1)
+                let kind: Float = (feature["id"] as? String == "coastline") ? 1.0 : 0.0
                 for line in lines {
-                    var previous: Double?
+                    var prevLon: Double?
+                    var prevVec: SIMD4<Float>?
                     for xy in line where xy.count >= 2 {
-                        let point = CGPoint(x: (xy[0] + 180) / 360 * Double(width),
-                                            y: (xy[1] + 90) / 180 * Double(height))
-                        if let previous, abs(xy[0] - previous) < 180 { ctx.addLine(to: point) }
-                        else { ctx.move(to: point) }
-                        previous = xy[0]
+                        let lon = xy[0]
+                        let lat = xy[1]
+                        let latR = lat * rad
+                        let lonR = lon * rad
+                        let cosLat = cos(latR)
+                        let vec = SIMD4<Float>(
+                            Float(cosLat * cos(lonR)),
+                            Float(cosLat * sin(lonR)),
+                            Float(sin(latR)),
+                            kind
+                        )
+                        if let pLon = prevLon, let pVec = prevVec, abs(lon - pLon) < 180.0 {
+                            vertices.append(pVec)
+                            vertices.append(vec)
+                        }
+                        prevLon = lon
+                        prevVec = vec
                     }
                 }
-                ctx.strokePath()
             }
-            texture.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0,
-                            withBytes: bytes, bytesPerRow: width)
-            if let command = queue.makeCommandBuffer(), let blit = command.makeBlitCommandEncoder() {
-                blit.generateMipmaps(for: texture)
-                blit.endEncoding()
-                command.commit()
-            }
-            return texture
+            guard !vertices.isEmpty,
+                  let buffer = device.makeBuffer(
+                    bytes: vertices,
+                    length: vertices.count * MemoryLayout<SIMD4<Float>>.stride,
+                    options: .storageModeShared
+                  )
+            else { return nil }
+            return (buffer, vertices.count)
         }
 
         /// One row of colour per weather layer, indexed by `GlobeLayer.rawValue`.
@@ -284,6 +306,13 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
         var weatherState: SIMD4<Float>
         var weatherScale: SIMD4<Float>
         var satelliteRect: SIMD4<Float>
+    }
+
+    private struct BorderPassUniforms {
+        var color: SIMD4<Float>
+        var offset: SIMD2<Float>
+        var coastWeight: Float
+        var borderWeight: Float
     }
 
     init(resources: Resources) {
@@ -482,9 +511,45 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
         encoder.setFragmentTexture(hasBackdrop ? (backdropTexture ?? resources.emptyWeather)
                                                : (blend?.later ?? resources.emptyWeather), index: 5)
         encoder.setFragmentTexture(trail, index: 6)
-        encoder.setFragmentTexture(resources.borders, index: 7)
-        encoder.setFragmentTexture(satelliteTexture ?? resources.emptySatellite, index: 8)
+        encoder.setFragmentTexture(satelliteTexture ?? resources.emptySatellite, index: 7)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+
+        if drawnLayer != .daylight, let borderBuffer = resources.borderVertices, resources.borderVertexCount > 0 {
+            // Fade coarse 1:50m vector coastlines completely once live high-res satellite
+            // shorelines take over (12x..32x), while keeping national borders crisp.
+            let zoomF = Float(camera.zoom)
+            let coastT = min(1, max(0, (zoomF - 12.0) / 20.0))
+            let coastWeight: Float = 1.0 - coastT
+            let borderWeight: Float = 0.62
+            let pxX = Float(2.0 / max(view.drawableSize.width, 1.0))
+            let pxY = Float(2.0 / max(view.drawableSize.height, 1.0))
+
+            encoder.setRenderPipelineState(resources.borderPipeline)
+            encoder.setVertexBuffer(borderBuffer, offset: 0, index: 0)
+            encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
+
+            // Pass 1: subtle dark casing offset by 1px for contrast over bright heat/rain stops.
+            var casing = BorderPassUniforms(
+                color: SIMD4(0.0, 0.0, 0.0, 0.36),
+                offset: SIMD2(pxX * 0.9, -pxY * 0.9),
+                coastWeight: coastWeight,
+                borderWeight: borderWeight
+            )
+            encoder.setVertexBytes(&casing, length: MemoryLayout<BorderPassUniforms>.stride, index: 2)
+            encoder.setFragmentBytes(&casing, length: MemoryLayout<BorderPassUniforms>.stride, index: 2)
+            encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: resources.borderVertexCount)
+
+            // Pass 2: crisp 1px bright coastline & country border linework.
+            var line = BorderPassUniforms(
+                color: SIMD4(0.95, 0.98, 1.0, 0.64),
+                offset: .zero,
+                coastWeight: coastWeight,
+                borderWeight: borderWeight
+            )
+            encoder.setVertexBytes(&line, length: MemoryLayout<BorderPassUniforms>.stride, index: 2)
+            encoder.setFragmentBytes(&line, length: MemoryLayout<BorderPassUniforms>.stride, index: 2)
+            encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: resources.borderVertexCount)
+        }
         encoder.endEncoding()
         buffer.present(drawable)
         buffer.commit()
@@ -544,6 +609,41 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
         return float4(1, 0, 0, 1);
     }
 
+    struct BorderPassUniforms {
+        float4 color;
+        float2 offset;
+        float coastWeight;
+        float borderWeight;
+    };
+
+    struct BorderOut {
+        float4 position [[position]];
+        float depth;
+        float weight;
+    };
+
+    vertex BorderOut borderVertex(uint index [[vertex_id]],
+                                  const device float4* vertices [[buffer(0)]],
+                                  constant Uniforms& globe [[buffer(1)]],
+                                  constant BorderPassUniforms& pass [[buffer(2)]]) {
+        float4 v = vertices[index];
+        float3 p = v.xyz;
+        float depth = dot(p, globe.front.xyz);
+        float x = dot(p, globe.east.xyz);
+        float y = dot(p, globe.north.xyz);
+        float2 ndc = float2(x / max(globe.viewport.x, 1e-6), y / max(globe.viewport.y, 1e-6)) + pass.offset;
+        float weight = v.w > 0.5 ? pass.coastWeight : pass.borderWeight;
+        return { float4(ndc, 0.0, 1.0), depth, weight };
+    }
+
+    fragment float4 borderFragment(BorderOut input [[stage_in]],
+                                   constant BorderPassUniforms& pass [[buffer(2)]]) {
+        float limb = smoothstep(0.015, 0.14, input.depth);
+        float alpha = pass.color.a * input.weight * limb;
+        if (alpha < 0.004) { discard_fragment(); }
+        return float4(pass.color.rgb, alpha);
+    }
+
     float2 earthUV(float3 normal) {
         const float pi = 3.14159265359;
         return float2(0.5 + atan2(normal.y, normal.x) / (2.0 * pi),
@@ -552,8 +652,9 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
 
     float4 weatherColor(float2 earth, constant Uniforms& globe, texture2d<float> weather,
                         texture2d<float> ramps, texture2d<float> weatherLater,
-                        texture2d<float> trails, thread float& available) {
+                        texture2d<float> trails, thread float& available, thread float& windStreak) {
         available = 0.0;
+        windStreak = 0.0;
         float latitude = 90.0 - earth.y * 180.0;
         float longitude = earth.x * 360.0 - 180.0;
         float offset = fmod(longitude - globe.weatherRegion.y + 360.0, 360.0);
@@ -648,9 +749,17 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
             position = reading.r / max(available, 0.0001);
         }
         float4 swatch = ramps.sample(ramp, float2(position, row));
-        float3 color = mix(swatch.rgb, float3(0.63, 0.91, 1.0), streak);
-        float opacity = min(1.0, swatch.a * globe.weatherState.z * (1.0 + 0.5 * streak));
-        return float4(color, opacity * coverage);
+        if (layer == 3.0) {
+            // Keep wind background tint subtle over calm areas and deepen smoothly
+            // in stronger wind corridors; streaks composite separately on top.
+            windStreak = streak * coverage;
+            float speedGain = smoothstep(0.04, 0.55, position);
+            float3 windTint = mix(swatch.rgb, float3(0.04, 0.52, 0.94), speedGain * 0.55);
+            float washOpacity = mix(0.15, 0.44, speedGain) * (globe.weatherState.z / 0.36);
+            return float4(windTint, clamp(washOpacity, 0.0, 0.55) * coverage);
+        }
+        float opacity = min(1.0, swatch.a * globe.weatherState.z);
+        return float4(swatch.rgb, opacity * coverage);
     }
 
     fragment float4 globeFragment(Vertex input [[stage_in]],
@@ -662,8 +771,7 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
                                   texture2d<float> ramps [[texture(4)]],
                                   texture2d<float> weatherLater [[texture(5)]],
                                   texture2d<float> trails [[texture(6)]],
-                                  texture2d<float> borders [[texture(7)]],
-                                  texture2d<float> satelliteDetail [[texture(8)]]) {
+                                  texture2d<float> satelliteDetail [[texture(7)]]) {
         constexpr sampler imagery(s_address::repeat, t_address::clamp_to_edge,
                                    min_filter::linear, mag_filter::linear, mip_filter::linear);
         const float cloudRadius = 1.009;
@@ -715,8 +823,11 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
         float twilight = 4.0 * daylight * (1.0 - daylight);
         float irradiance = 0.25 + 0.75 * sqrt(saturate(incidence));
 
-        // Smoothly clear the static NASA cloud layer as the camera zooms into regional/city satellite views.
-        float cloudFade = 1.0 - smoothstep(2.4, 6.5, globe.viewport.w);
+        // Hide static NASA clouds when a weather layer is active so real heat/wind/rain
+        // layers sit cleanly over satellite geography; in daylight mode, fade clouds past 2.4x-6.5x.
+        float cloudFade = globe.weatherState.x > 0.5
+            ? 0.0
+            : (1.0 - smoothstep(2.4, 6.5, globe.viewport.w));
 
         // Follow the actual light ray up to the cloud shell to cast a separate shadow on the terrain.
         float lightDistance = sqrt(incidence * incidence + cloudRadius * cloudRadius - 1.0) - incidence;
@@ -727,13 +838,45 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
 
         // Water picks up a tight reflection where the viewing and lighting angles meet.
         float3 halfway = normalize(globe.sun.xyz + globe.front.xyz + float3(0.00001));
-        float ocean = smoothstep(0.009, 0.035, terrain.b - terrain.g)
-            * (1.0 - smoothstep(0.025, 0.1, terrain.g));
+        float ocean = smoothstep(0.006, 0.028, terrain.b - terrain.g)
+            * (1.0 - smoothstep(0.03, 0.11, terrain.g));
         float glint = pow(saturate(dot(normal, halfway)), 64.0) * ocean * daylight * (1.0 - shadowCover);
         sunlit += float3(0.14, 0.23, 0.28) * glint;
 
-        float nightTerrain = mix(0.035, 0.14, 1.0 - cloudFade);
-        float3 shadow = lights * 1.55 + terrain * nightTerrain + float3(0.002, 0.003, 0.008);
+        // At space overview, NASA Black Marble city lights glow over dark night terrain.
+        // Past ~4.5x zoom, blend smoothly into a realistic nocturnal satellite look:
+        // deep midnight-navy water, dark moonlit indigo land/parks, and high-resolution
+        // warm golden city-light illumination tracing the actual satellite street grid,
+        // bridges, and urban blocks (masked by Black Marble so rural areas/deserts stay dark).
+        float deepNight = smoothstep(4.5, 16.0, globe.viewport.w);
+        float3 spaceNight = lights * 1.55
+                          + terrain * (globe.weatherState.x > 0.5 ? 0.15 : 0.035)
+                          + float3(0.002, 0.003, 0.008);
+        float3 shadow = spaceNight;
+        if (deepNight > 0.001) {
+            float nightLuma = dot(terrain, float3(0.2126, 0.7152, 0.0722));
+            // Deep midnight-indigo base: dark glassy rivers/ocean and crisp moonlit land/parks.
+            float darkWater = max(ocean, 1.0 - smoothstep(0.038, 0.078, nightLuma));
+            float3 nightBase = terrain * mix(float3(0.14, 0.20, 0.36), float3(0.06, 0.11, 0.26), darkWater);
+
+            // Use Black Marble strictly as a macro populated-region mask (zero over rural deserts/ocean),
+            // then illuminate only razor-sharp satellite urban avenues, rooftops, bridges, and piers.
+            float lightsLuma = dot(lights, float3(0.2126, 0.7152, 0.0722));
+            float cityMask = smoothstep(0.05, 0.42, lightsLuma);
+            float maxC = max(terrain.r, max(terrain.g, terrain.b));
+            float minC = min(terrain.r, min(terrain.g, terrain.b));
+            float sat = (maxC - minC) / max(maxC, 0.001);
+            float greenness = max(0.0, terrain.g - max(terrain.r, terrain.b));
+            float urbanSurface = smoothstep(0.085, 0.32, nightLuma)
+                               * (1.0 - smoothstep(0.16, 0.42, sat))
+                               * (1.0 - smoothstep(0.003, 0.020, greenness))
+                               * (1.0 - darkWater);
+            float sparkle = pow(urbanSurface, 2.2);
+            float3 streetGlow = float3(1.0, 0.56, 0.16) * (urbanSurface * cityMask * 0.10)
+                              + float3(1.0, 0.78, 0.42) * (sparkle * cityMask * 0.28);
+            float3 deepNightSurface = nightBase + streetGlow;
+            shadow = mix(spaceNight, deepNightSurface, deepNight);
+        }
         float3 surface = mix(shadow, sunlit, daylight) + twilight * float3(0.025, 0.011, 0.017);
         float air = pow(1.0 - saturate(depth), 3.0);
         surface += air * mix(float3(0.010, 0.023, 0.055), float3(0.05, 0.16, 0.38), rimSunlight);
@@ -755,18 +898,38 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
         }
         if (globe.weatherState.x > 0.0 && distance < 1.0) {
             float available = 0.0;
+            float windStreak = 0.0;
             float4 weatherLayer = float4(0.0);
             if (globe.weatherScale.w >= 0.0) {
-                weatherLayer = weatherColor(uv, globe, weather, ramps, weatherLater, trails, available);
+                weatherLayer = weatherColor(uv, globe, weather, ramps, weatherLater, trails, available, windStreak);
             }
-            // Keep the solar terminator visible underneath each forecast layer.
-            float solarLight = mix(0.36, 1.0, daylight);
-            scene = mix(scene, weatherLayer.rgb * solarLight, weatherLayer.a * silhouette);
+            // Preserve satellite geography (land vs ocean contrast, mountain relief,
+            // rivers, urban structure) directly through every weather heatmap.
+            float terrainLuma = dot(terrain, float3(0.2126, 0.7152, 0.0722));
+            float relief = clamp(pow(max(terrainLuma, 0.004) / 0.105, 0.38), 0.54, 1.42);
+            float landContrast = mix(1.08, 0.70, ocean);
+            float geoShade = relief * landContrast;
+            float solarLight = mix(0.42, 1.0, daylight);
+
+            float layer = globe.weatherState.x;
+            float reliefStrength = layer == 2.0 ? 0.52 : 0.85;
+            float3 weatherTint = weatherLayer.rgb * mix(1.0, geoShade, reliefStrength) * solarLight;
+
+            // Gently relax temperature/wind wash opacity when zoomed deep so live
+            // Apple Maps satellite imagery shines crisply underneath.
+            float zoomRelax = (layer == 1.0)
+                ? mix(1.0, 0.82, smoothstep(5.0, 20.0, globe.viewport.w))
+                : 1.0;
+            float blendAlpha = weatherLayer.a * zoomRelax * silhouette;
+            scene = mix(scene, weatherTint, blendAlpha);
+
+            if (windStreak > 0.001) {
+                float3 streakColor = mix(float3(0.55, 0.90, 1.0), float3(0.95, 0.99, 1.0), windStreak) * mix(0.65, 1.0, daylight);
+                scene = mix(scene, streakColor, min(0.88, windStreak * 0.90) * silhouette);
+            }
+
             float hatch = 1.0 - smoothstep(0.5, 1.5, fmod(input.position.x + input.position.y, 16.0));
             scene = mix(scene, float3(0.46), 0.045 * hatch * (1.0 - available) * silhouette);
-            float borderLevel = max(0.0, log2(float(borders.get_width()) * footprint));
-            float outline = borders.sample(imagery, uv, level(borderLevel)).r;
-            scene = mix(scene, float3(0.78), outline * 0.72 * silhouette);
         }
         return float4(scene, 1.0);
     }

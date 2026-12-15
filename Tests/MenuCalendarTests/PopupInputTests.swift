@@ -62,4 +62,37 @@ final class PopupInputTests: XCTestCase {
 
         panel.closePopup()
     }
+
+    func testWorldClockStripKeepsPopupActiveForGlobePinch() throws {
+        _ = NSApplication.shared
+        DaylightMapView.prepareGlobe()
+        let location = LocalGlobeLocation()
+        let panel = CalendarPanel(location: location, showOptions: { _ in })
+        panel.setFrameOrigin(CGPoint(x: 200, y: 200))
+        panel.orderFrontRegardless()
+        for _ in 0..<20 {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        }
+
+        let mirror = Mirror(reflecting: panel)
+        let input = try XCTUnwrap(mirror.children.first { $0.label == "input" }?.value as? PopupInput)
+
+        // Move pointer over the globe, then down onto the world-clock strip (e.g. clicking London).
+        let globeScreen = CGPoint(x: panel.frame.minX + 120, y: panel.frame.maxY - 90)
+        let clockStripScreen = CGPoint(x: panel.frame.minX + 60, y: panel.frame.minY + 28)
+        XCTAssertTrue(panel.frame.contains(clockStripScreen))
+
+        panel.updatePointer(globeScreen)
+        panel.updatePointer(clockStripScreen)
+        let inputMirror = Mirror(reflecting: input)
+        let stillOverSurface = try XCTUnwrap(inputMirror.children.first { $0.label == "overGestureSurface" }?.value as? Bool)
+        XCTAssertTrue(stillOverSurface, "Moving to the World Clock strip must not deactivate the popup")
+
+        // Moving outside the panel frame should still deactivate cleanly.
+        panel.updatePointer(CGPoint(x: panel.frame.minX - 40, y: panel.frame.minY - 40))
+        let afterLeave = try XCTUnwrap(Mirror(reflecting: input).children.first { $0.label == "overGestureSurface" }?.value as? Bool)
+        XCTAssertFalse(afterLeave)
+
+        panel.closePopup()
+    }
 }

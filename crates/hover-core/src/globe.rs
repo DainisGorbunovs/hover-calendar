@@ -5,8 +5,8 @@ use crate::weather_scale::GlobeLayer;
 
 pub const CAMERA_MIN_ZOOM: f64 = 0.78;
 pub const CAMERA_MAX_ZOOM: f64 = 1024.0;
-pub const CAMERA_OVERVIEW_ZOOM: f64 = 1.35;
-pub const CAMERA_CITY_ZOOM: f64 = 3.50;
+pub const CAMERA_OVERVIEW_ZOOM: f64 = 2.60;
+pub const CAMERA_CITY_ZOOM: f64 = 4.50;
 pub const WEATHER_REGION_SIDE: usize = 5;
 pub const WEATHER_MAP_ZOOM: f64 = 20.0;
 pub const MAX_MERCATOR_LAT: f64 = 85.05113;
@@ -189,6 +189,36 @@ impl GlobeCamera {
         } else {
             None
         }
+    }
+
+    /// Exact inverse of `project`: maps a point inside the viewport onto `(latitude, longitude)` degrees.
+    pub fn unproject(&self, point: Point2D, size: Size2D) -> Option<(f64, f64)> {
+        if size.width <= 0.0 || size.height <= 0.0 {
+            return None;
+        }
+        let radius = Self::radius(size, self.zoom);
+        if radius <= 1.0 {
+            return None;
+        }
+        let dx = (point.x - size.width * 0.5) / radius;
+        let dy = (size.height * 0.5 - point.y) / radius;
+        let r2 = dx * dx + dy * dy;
+        if r2 >= 0.998 {
+            return None;
+        }
+        let depth = (1.0 - r2).sqrt();
+        let lat0 = self.latitude.to_radians();
+        let lon0 = self.longitude.to_radians();
+        let front = [lat0.cos() * lon0.cos(), lat0.cos() * lon0.sin(), lat0.sin()];
+        let east = [-lon0.sin(), lon0.cos(), 0.0];
+        let north = [-lat0.sin() * lon0.cos(), -lat0.sin() * lon0.sin(), lat0.cos()];
+
+        let nx = front[0] * depth + east[0] * dx + north[0] * dy;
+        let ny = front[1] * depth + east[1] * dx + north[1] * dy;
+        let nz = front[2] * depth + east[2] * dx + north[2] * dy;
+        let lat = nz.clamp(-1.0, 1.0).asin().to_degrees();
+        let lon = ny.atan2(nx).to_degrees();
+        Some((lat, lon))
     }
 }
 
@@ -548,6 +578,25 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn project_and_unproject_roundtrip() {
+        let cam = GlobeCamera {
+            latitude: 51.5074,
+            longitude: -0.1278,
+            zoom: 4.5,
+        };
+        let size = Size2D {
+            width: 270.0,
+            height: 221.0,
+        };
+        for &(lat, lon) in &[(51.5074, -0.1278), (48.8566, 2.3522), (52.52, 13.405)] {
+            let pt = cam.project(lat, lon, size).expect("visible point");
+            let (ulat, ulon) = cam.unproject(pt, size).expect("unprojected");
+            assert!((ulat - lat).abs() < 1e-6, "lat {ulat} != {lat}");
+            assert!((ulon - lon).abs() < 1e-6, "lon {ulon} != {lon}");
         }
     }
 }

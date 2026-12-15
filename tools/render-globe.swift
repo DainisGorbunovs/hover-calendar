@@ -137,17 +137,31 @@ enum RenderGlobe {
         let deepDetail = await LiveSatelliteTiles.shared.load(
             camera: deepCamera, viewport: CGSize(width: 270, height: 221))
         render("globe-deep.png", camera: deepCamera, layer: .daylight, at: base, satellite: deepDetail)
+        render("globe-deep-night.png", camera: deepCamera, layer: .daylight,
+               at: base.addingTimeInterval(12 * 3600), satellite: deepDetail)
 
-        // Each weather layer over its region, and the blend across one hour.
+        // Each weather layer over its region (with live satellite detail underneath), and the blend across one hour.
         let weatherCamera = GlobeCamera(latitude: region.latitude, longitude: region.longitude,
                                         zoom: WeatherRegion.mapZoom)
+        let weatherSatellite = await LiveSatelliteTiles.shared.load(
+            camera: weatherCamera, viewport: CGSize(width: 270, height: 221))
         for layer in [GlobeLayer.temperature, .precipitation, .wind] {
             let name = layer.title.replacingOccurrences(of: " ", with: "")
             for percent in [0, 50, 100] {
                 render("weather-\(name)-\(percent).png", camera: weatherCamera, layer: layer,
-                       at: base.addingTimeInterval(Double(percent) / 100 * 3600))
+                       at: base.addingTimeInterval(Double(percent) / 100 * 3600),
+                       satellite: weatherSatellite)
             }
         }
+        // Overview temperature blend over the hemisphere.
+        let overviewRegion = WeatherRegion.global
+        let overviewField = AppleWeatherField(region: overviewRegion,
+                                              frames: [forecastFrame(hour: 0, shift: 0),
+                                                       forecastFrame(hour: 1, shift: 1)],
+                                              attribution: nil)
+        render("weather-overview-Temperature.png",
+               camera: GlobeCamera.overview(sun: SolarPosition(at: base), home: home),
+               layer: .temperature, at: base.addingTimeInterval(1800), from: overviewField)
 
         let replayTime = ProcessInfo.processInfo.environment["GLOBE_PREVIEW_TIME"].flatMap {
             ISO8601DateFormatter().date(from: $0)

@@ -104,9 +104,9 @@ impl GlobeLayer {
     pub fn overlay_opacity(self) -> f64 {
         match self {
             Self::Daylight => 0.0,
-            Self::Temperature => 0.64,
-            Self::Wind => 0.8,
-            Self::Precipitation => 1.0,
+            Self::Temperature => 0.48,
+            Self::Wind => 0.36,
+            Self::Precipitation => 0.66,
         }
     }
 

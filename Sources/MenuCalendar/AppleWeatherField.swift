@@ -85,16 +85,14 @@ extension GlobeLayer {
         }
     }
 
-    /// Scales the ramp's own alpha so the terrain still reads through a layer
-    /// whose colours are fully opaque.
+    /// Scales the ramp's own alpha so satellite terrain, coastlines, and ocean
+    /// contrast stay readable through every weather overlay.
     var overlayOpacity: Double {
         switch self {
         case .daylight: 0
-        case .temperature: 0.64
-        // Apple's wind blue is opaque; its map draws coastlines on top, and the
-        // globe has none, so let the land show faintly through instead.
-        case .wind: 0.8
-        case .precipitation: 1
+        case .temperature: 0.48
+        case .wind: 0.36
+        case .precipitation: 0.66
         }
     }
 
@@ -275,9 +273,13 @@ struct AppleWeatherField: Sendable {
     /// Bilinear reading at the city pin, which can lie away from the center
     /// of a camera-aligned forecast grid.
     func sample(at city: WorldClockLocation, instant: Date) -> WeatherSample? {
+        sample(latitude: city.latitude, longitude: city.longitude, instant: instant)
+    }
+
+    func sample(latitude: Double, longitude: Double, instant: Date) -> WeatherSample? {
         guard let hours = bracket(at: instant) else { return nil }
-        let dx = (city.longitude - region.west + 720).truncatingRemainder(dividingBy: 360)
-        let u = dx / region.longitudeSpan, v = (region.north - city.latitude) / region.latitudeSpan
+        let dx = (longitude - region.west + 720).truncatingRemainder(dividingBy: 360)
+        let u = dx / region.longitudeSpan, v = (region.north - latitude) / region.latitudeSpan
         guard (0...1).contains(u), (0...1).contains(v) else { return nil }
         let side = WeatherRegion.side
         let x = u * Double(side - 1), y = v * Double(side - 1)
@@ -328,6 +330,53 @@ struct GlobeTileField: Sendable {
     let reading: String?
     var radar: Bool = false
     var backdrop: Backdrop? = nil
+
+    /// Sample the normalized `0…1` colour-scale position at `(latitude, longitude)`,
+    /// preferring the high-resolution regional grid and falling back to the global backdrop.
+    func samplePosition(latitude: Double, longitude: Double) -> Double? {
+        func lookup(in grid: [SIMD2<UInt16>], width: Int, height: Int, u: Double, v: Double) -> Double? {
+            guard width > 0, height > 0, grid.count == width * height,
+                  u >= 0, u <= 1, v >= 0, v <= 1 else { return nil }
+            let col = min(width - 1, max(0, Int((u * Double(width - 1)).rounded())))
+            let row = min(height - 1, max(0, Int((v * Double(height - 1)).rounded())))
+            let cell = grid[row * width + col]
+            guard cell.y > 0 else { return nil }
+            return min(1.0, max(0.0, Double(cell.x) / Double(cell.y)))
+        }
+
+        let offset = ((longitude - region.west).truncatingRemainder(dividingBy: 360) + 360)
+            .truncatingRemainder(dividingBy: 360)
+        if region.longitudeSpan > 0, region.latitudeSpan > 0 {
+            let u = offset / region.longitudeSpan
+            let v = (region.north - latitude) / region.latitudeSpan
+            if let pos = lookup(in: pixels, width: width, height: height, u: u, v: v) {
+                return pos
+            }
+        }
+        if let backdrop {
+            let wrappedLon = ((longitude + 180).truncatingRemainder(dividingBy: 360) + 360)
+                .truncatingRemainder(dividingBy: 360)
+            let u = wrappedLon / 360.0
+            let v = (90.0 - latitude) / 180.0
+            return lookup(in: backdrop.pixels, width: backdrop.width, height: backdrop.height, u: u, v: v)
+        }
+        return nil
+    }
+
+    /// Sample signed `(east, north)` km/h wind vector at `(latitude, longitude)` if inside the regional grid.
+    func sampleWindVector(latitude: Double, longitude: Double) -> SIMD2<Float>? {
+        guard layer == .wind, width > 0, height > 0, vectors.count == width * height,
+              region.longitudeSpan > 0, region.latitudeSpan > 0 else { return nil }
+        let offset = ((longitude - region.west).truncatingRemainder(dividingBy: 360) + 360)
+            .truncatingRemainder(dividingBy: 360)
+        let u = offset / region.longitudeSpan
+        let v = (region.north - latitude) / region.latitudeSpan
+        guard u >= 0, u <= 1, v >= 0, v <= 1 else { return nil }
+        let col = min(width - 1, max(0, Int((u * Double(width - 1)).rounded())))
+        let row = min(height - 1, max(0, Int((v * Double(height - 1)).rounded())))
+        let vec = vectors[row * width + col]
+        return hypot(vec.x, vec.y) > 0.01 ? vec : nil
+    }
 }
 
 actor AppleWeatherService {

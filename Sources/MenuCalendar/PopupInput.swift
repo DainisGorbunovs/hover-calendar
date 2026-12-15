@@ -127,9 +127,10 @@ final class PopupInput {
             if overGestureSurface { leaveCanvas() }
             return
         }
-        let point = panel.convertPoint(fromScreen: screenPoint)
-        let hovered = scrollSurface(at: point) != nil || overWeatherMap(at: point)
-        if hovered {
+        // Keep the popup active across its entire frame (globe, calendar, and
+        // world-clock strip) so moving down to click a city like London never
+        // yields app activation and breaks subsequent trackpad pinches.
+        if panel.frame.contains(screenPoint) {
             ensureActive()
         } else if overGestureSurface {
             leaveCanvas()
@@ -162,11 +163,9 @@ final class PopupInput {
     }
 
     private func requestActivation() {
-        if #available(macOS 14, *) {
-            NSApp.activate()
-        } else {
-            NSApp.activate(ignoringOtherApps: true)
-        }
+        // LSUIElement floating panels need non-cooperative activation to reliably
+        // reclaim key-window focus for trackpad magnification gestures.
+        NSApp.activate(ignoringOtherApps: true)
         guard !NSApp.isActive, Bundle.main.bundleURL.pathExtension == "app" else { return }
 
         // A hover can be rejected by cooperative activation. Launch Services can foreground the running instance.
@@ -259,11 +258,16 @@ final class PopupInput {
         let windowPoint = scrollSurface(at: event.locationInWindow) != nil
             ? event.locationInWindow
             : panel.map { $0.convertPoint(fromScreen: NSEvent.mouseLocation) } ?? event.locationInWindow
-        let hit = scrollSurface(at: windowPoint)
-        guard let surface = phase.contains(.began) ? hit : pinchSurface ?? hit,
+        let directHit = scrollSurface(at: windowPoint)
+        let inPanel = panel?.frame.contains(NSEvent.mouseLocation) == true && !overWeatherMap(at: windowPoint)
+        let fallbackHit: ScrollSurface? = directHit ?? (inPanel ? .globe : nil)
+        guard let surface = phase.contains(.began) ? fallbackHit : pinchSurface ?? fallbackHit,
               let view = view(for: surface) else { return false }
 
-        let point = view.convert(windowPoint, from: nil)
+        let rawPoint = view.convert(windowPoint, from: nil)
+        let point = view.bounds.contains(rawPoint)
+            ? rawPoint
+            : CGPoint(x: view.bounds.midX, y: view.bounds.midY)
         guard let pinch = tracker.update(phase: phase, delta: delta, point: point, bounds: view.bounds)
         else { return false }
 
@@ -276,12 +280,19 @@ final class PopupInput {
 
     func observeTouches(_ event: NSEvent, in view: NSView, ending: Bool = false, cancelled: Bool = false) -> Bool {
         guard active, let panel else { return false }
-        let windowPoint = panel.convertPoint(fromScreen: NSEvent.mouseLocation)
-        guard let surface = pinchSurface ?? scrollSurface(at: windowPoint),
+        let screenPoint = NSEvent.mouseLocation
+        let windowPoint = panel.convertPoint(fromScreen: screenPoint)
+        let directHit = scrollSurface(at: windowPoint)
+        let inPanel = panel.frame.contains(screenPoint) && !overWeatherMap(at: windowPoint)
+        let fallbackHit: ScrollSurface? = directHit ?? (inPanel ? .globe : nil)
+        guard let surface = pinchSurface ?? fallbackHit,
               let target = self.view(for: surface) else { return false }
 
         let fingers = Array(event.touches(matching: .touching, in: view))
-        let point = target.convert(windowPoint, from: nil)
+        let rawPoint = target.convert(windowPoint, from: nil)
+        let point = target.bounds.contains(rawPoint)
+            ? rawPoint
+            : CGPoint(x: target.bounds.midX, y: target.bounds.midY)
         if source == .native {
             if ending, cancelled || fingers.count < 2 {
                 let phase: NSEvent.Phase = cancelled ? .cancelled : .ended

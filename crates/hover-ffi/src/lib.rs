@@ -244,6 +244,12 @@ pub fn globe_camera_magnified(
         .into()
 }
 
+#[derive(Debug, Clone, Copy, uniffi::Record)]
+pub struct FfiLatLon {
+    pub latitude: f64,
+    pub longitude: f64,
+}
+
 #[uniffi::export]
 pub fn globe_camera_project(
     camera: FfiGlobeCamera,
@@ -261,6 +267,29 @@ pub fn globe_camera_project(
             },
         )
         .map(|p| FfiPoint2D { x: p.x, y: p.y })
+}
+
+#[uniffi::export]
+pub fn globe_camera_unproject(
+    camera: FfiGlobeCamera,
+    point: FfiPoint2D,
+    size: FfiSize2D,
+) -> Option<FfiLatLon> {
+    globe::GlobeCamera::from(camera)
+        .unproject(
+            globe::Point2D {
+                x: point.x,
+                y: point.y,
+            },
+            globe::Size2D {
+                width: size.width,
+                height: size.height,
+            },
+        )
+        .map(|(latitude, longitude)| FfiLatLon {
+            latitude,
+            longitude,
+        })
 }
 
 #[derive(uniffi::Object)]

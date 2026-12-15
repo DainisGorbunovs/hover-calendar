@@ -11,8 +11,8 @@ struct GlobeCamera: Equatable {
 
     static let minimumZoom = 0.78
     static let maximumZoom = 1024.0
-    static let overviewZoom = 1.35
-    static let cityZoom = 3.50
+    static let overviewZoom = 2.60
+    static let cityZoom = 4.50
 
     var ffi: FfiGlobeCamera {
         FfiGlobeCamera(latitude: latitude, longitude: longitude, zoom: zoom)
@@ -83,5 +83,13 @@ struct GlobeCamera: Equatable {
             longitude: meridian,
             size: FfiSize2D(width: Double(size.width), height: Double(size.height))
         ).map { CGPoint(x: $0.x, y: $0.y) }
+    }
+
+    func unproject(_ point: CGPoint, in size: CGSize) -> (latitude: Double, longitude: Double)? {
+        globeCameraUnproject(
+            camera: ffi,
+            point: FfiPoint2D(x: Double(point.x), y: Double(point.y)),
+            size: FfiSize2D(width: Double(size.width), height: Double(size.height))
+        ).map { ($0.latitude, $0.longitude) }
     }
 }

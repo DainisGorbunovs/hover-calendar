@@ -1,7 +1,7 @@
 //! Live Apple Maps `style=7` satellite tile signer, async fetcher, macOS ImageIO JPEG decoder,
-//! and bounded in-memory LRU regional detail assembler for deep globe zoom.
+//! and bounded memory + write-once disk cache for deep globe zoom.
 //!
-//! Zero external subprocesses and zero disk writes during live viewing.
+//! Zero external subprocesses.
 
 use crate::globe::{GlobeCamera, MAX_MERCATOR_LAT};
 use aes::Aes256;
@@ -13,6 +13,8 @@ use rand::Rng;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
@@ -30,6 +32,8 @@ pub const SATELLITE_MAX_LIVE_ZOOM: u32 = 16;
 const MAX_GRID_COLS: u32 = 8;
 const MAX_GRID_ROWS: u32 = 7;
 const MAX_CACHED_TILES: usize = 512;
+const MAX_DISK_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+const PRUNE_CHECK_INTERVAL: usize = 200;
 const MAX_CONCURRENT_FETCHES: usize = 16;
 
 // ---------------------------------------------------------------------------
@@ -471,8 +475,84 @@ impl SatelliteTilePlan {
 }
 
 // ---------------------------------------------------------------------------
-// Bounded in-memory LRU cache (compressed JPEGs, ~8 MB max, zero SSD writes)
+// Bounded in-memory LRU + write-once persistent disk cache (~256 MB cap)
 // ---------------------------------------------------------------------------
+
+pub fn default_satellite_cache_dir() -> Option<PathBuf> {
+    dirs::cache_dir().map(|c| c.join("local.menucalendar.app").join("SatelliteTiles"))
+}
+
+fn tile_cache_path(root: &Path, z: u32, x: u32, y: u32) -> PathBuf {
+    root.join(z.to_string()).join(format!("{x}_{y}.jpg"))
+}
+
+fn read_disk_tile(root: &Path, z: u32, x: u32, y: u32) -> Option<Vec<u8>> {
+    let path = tile_cache_path(root, z, x, y);
+    let data = std::fs::read(&path).ok()?;
+    if data.starts_with(&[0xff, 0xd8]) {
+        Some(data)
+    } else {
+        let _ = std::fs::remove_file(&path);
+        None
+    }
+}
+
+fn write_disk_tile_once(root: &Path, z: u32, x: u32, y: u32, jpeg: &[u8]) {
+    if !jpeg.starts_with(&[0xff, 0xd8]) {
+        return;
+    }
+    let path = tile_cache_path(root, z, x, y);
+    if path.exists() {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension(format!("jpg.tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, jpeg).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn prune_disk_cache(root: &Path, max_bytes: u64) {
+    let Ok(zoom_dirs) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total: u64 = 0;
+    for z_entry in zoom_dirs.flatten() {
+        let Ok(tiles) = std::fs::read_dir(z_entry.path()) else {
+            continue;
+        };
+        for entry in tiles.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let size = meta.len();
+            let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+            total = total.saturating_add(size);
+            files.push((entry.path(), size, modified));
+        }
+    }
+    if total <= max_bytes {
+        return;
+    }
+    let target = (max_bytes * 4) / 5;
+    files.sort_by_key(|(_, _, mtime)| *mtime);
+    for (path, size, _) in files {
+        if total <= target {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(size);
+        }
+    }
+}
 
 struct JpegLruCache {
     entries: HashMap<(u32, u32, u32), (u64, Arc<Vec<u8>>)>,
@@ -514,16 +594,22 @@ impl JpegLruCache {
     }
 }
 
-/// Async Apple Maps `style=7` satellite tile client with bounded in-memory LRU caching.
+/// Async Apple Maps `style=7` satellite tile client with in-memory LRU + write-once disk cache.
 pub struct LiveSatelliteClient {
     rt: tokio::runtime::Runtime,
     http: reqwest::Client,
     sem: Arc<Semaphore>,
     cache: Arc<Mutex<JpegLruCache>>,
+    disk_dir: Option<Arc<PathBuf>>,
+    disk_writes: Arc<AtomicUsize>,
 }
 
 impl LiveSatelliteClient {
     pub fn new() -> Result<Self, String> {
+        Self::with_cache_dir(default_satellite_cache_dir())
+    }
+
+    pub fn with_cache_dir(disk_dir: Option<PathBuf>) -> Result<Self, String> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -539,6 +625,8 @@ impl LiveSatelliteClient {
             http,
             sem: Arc::new(Semaphore::new(MAX_CONCURRENT_FETCHES)),
             cache: Arc::new(Mutex::new(JpegLruCache::new())),
+            disk_dir: disk_dir.map(Arc::new),
+            disk_writes: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -556,6 +644,7 @@ impl LiveSatelliteClient {
             let mut handles = Vec::with_capacity(coords.len());
             for (col, row, x, y) in coords {
                 let z = plan.zoom;
+                // 1. In-memory LRU hit (0 ms, zero syscalls)
                 let cached = self
                     .cache
                     .lock()
@@ -565,13 +654,38 @@ impl LiveSatelliteClient {
                     handles.push(tokio::spawn(async move { (col, row, Some(jpeg)) }));
                     continue;
                 }
+                // 2. Persistent write-once disk cache hit (< 1 ms, zero network)
+                if let Some(dir) = &self.disk_dir
+                    && let Some(bytes) = read_disk_tile(dir, z, x, y)
+                {
+                    let arc = if let Ok(mut c) = self.cache.lock() {
+                        c.insert((z, x, y), bytes)
+                    } else {
+                        Arc::new(bytes)
+                    };
+                    handles.push(tokio::spawn(async move { (col, row, Some(arc)) }));
+                    continue;
+                }
+                // 3. Network fetch + write-once persist
                 let http = self.http.clone();
                 let sem = Arc::clone(&self.sem);
                 let cache = Arc::clone(&self.cache);
+                let disk_dir = self.disk_dir.clone();
+                let disk_writes = Arc::clone(&self.disk_writes);
                 handles.push(tokio::spawn(async move {
                     let _permit = sem.acquire().await.ok();
                     let jpeg = fetch_satellite_tile(&http, z, x, y, 2).await;
                     let arc = jpeg.map(|bytes| {
+                        if let Some(dir) = disk_dir {
+                            write_disk_tile_once(&dir, z, x, y, &bytes);
+                            let n = disk_writes.fetch_add(1, Ordering::Relaxed) + 1;
+                            if n % PRUNE_CHECK_INTERVAL == 0 {
+                                let prune_dir = Arc::clone(&dir);
+                                tokio::task::spawn_blocking(move || {
+                                    prune_disk_cache(&prune_dir, MAX_DISK_CACHE_BYTES);
+                                });
+                            }
+                        }
                         if let Ok(mut c) = cache.lock() {
                             c.insert((z, x, y), bytes)
                         } else {
@@ -642,7 +756,7 @@ mod tests {
         let cam = GlobeCamera {
             latitude: 40.7,
             longitude: -74.0,
-            zoom: 1.35,
+            zoom: crate::globe::CAMERA_OVERVIEW_ZOOM,
         };
         assert!(SatelliteTilePlan::for_camera(cam, 270.0, 221.0).is_none());
     }
@@ -689,5 +803,29 @@ mod tests {
         let key = [0x42u8; 32];
         assert_eq!(aes256_cbc_encrypt_zero_iv_pkcs7(&key, b"").len(), 16);
         assert_eq!(aes256_cbc_encrypt_zero_iv_pkcs7(&key, b"0123456789abcdef").len(), 32);
+    }
+
+    #[test]
+    fn disk_cache_writes_once_reads_back_and_prunes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake_jpeg_1 = vec![0xff, 0xd8, 0x01, 0x02, 0x03, 0xff, 0xd9];
+        let fake_jpeg_2 = vec![0xff, 0xd8, 0x09, 0x08, 0x07, 0xff, 0xd9];
+
+        write_disk_tile_once(dir.path(), 10, 301, 384, &fake_jpeg_1);
+        assert_eq!(read_disk_tile(dir.path(), 10, 301, 384), Some(fake_jpeg_1.clone()));
+
+        // Second write must be a no-op (write-once).
+        write_disk_tile_once(dir.path(), 10, 301, 384, &fake_jpeg_2);
+        assert_eq!(read_disk_tile(dir.path(), 10, 301, 384), Some(fake_jpeg_1));
+
+        // Corrupt non-JPEG file gets rejected and cleaned up.
+        let bad_path = tile_cache_path(dir.path(), 10, 1, 1);
+        std::fs::write(&bad_path, b"not-a-jpeg").unwrap();
+        assert!(read_disk_tile(dir.path(), 10, 1, 1).is_none());
+        assert!(!bad_path.exists());
+
+        // Pruning to a tiny cap removes oldest files cleanly.
+        prune_disk_cache(dir.path(), 1);
+        assert!(read_disk_tile(dir.path(), 10, 301, 384).is_none());
     }
 }

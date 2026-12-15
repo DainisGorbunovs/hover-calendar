@@ -36,6 +36,7 @@ struct DaylightMapView: View {
     @State private var forecast: GlobeForecast?
     @State private var forecastKey: GlobeForecastKey?
     @State private var satelliteDetail: GlobeSatelliteDetail?
+    @State private var hoverLocation: (point: CGPoint, size: CGSize)?
     /// The camera the globe last fetched weather for. The fetch task keys off
     /// this rather than the live camera, so dragging never restarts the fetch
     /// or swaps the texture mid-gesture — it re-targets only once the camera
@@ -52,7 +53,7 @@ struct DaylightMapView: View {
         let minute: Int
     }
 
-    private var zoomLimit: Double { layer == .daylight ? GlobeCamera.maximumZoom : WeatherRegion.mapZoom }
+    private var zoomLimit: Double { GlobeCamera.maximumZoom }
 
     private struct Textures {
         let day: URL
@@ -120,20 +121,31 @@ struct DaylightMapView: View {
                 && forecastKey?.precipitationMode == settled?.precipitationMode ? forecast : nil
             scene(active: city, at: context.date, sun: sun, forecast: visible)
                 .overlay(alignment: .bottomLeading) {
-                    if let city, !regionalMap {
+                    if let city, !regionalMap, layer == .daylight {
                         GlobeSolarBadge(city: city, instant: context.date).equatable()
-                            .padding(5)
+                            .padding(4)
                             .id(city.id)
                             .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(y: 3)))
                             .allowsHitTesting(false)
                     }
                 }
-                .overlay(alignment: .bottomTrailing) {
+                .overlay(alignment: .bottom) {
                     if !regionalMap, layer != .daylight, let city {
+                        let hoverReading: GlobeWeatherHover? = {
+                            guard dragStart == nil, pinchStart == nil, let h = hoverLocation,
+                                  h.point.y >= 26, h.point.y <= h.size.height - 38,
+                                  let coord = camera.unproject(h.point, in: h.size)
+                            else { return nil }
+                            return GlobeWeatherHover.sample(
+                                at: coord.latitude, longitude: coord.longitude, zoom: camera.zoom,
+                                layer: layer, forecast: visible, date: context.date
+                            )
+                        }()
                         GlobeLayerReading(layer: layer, precipitationMode: precipitationMode,
                                           forecast: visible, city: city, date: context.date,
-                                          citySample: citySample?.0 == city ? citySample?.1 : nil)
-                            .padding(5)
+                                          citySample: citySample?.0 == city ? citySample?.1 : nil,
+                                          hover: hoverReading)
+                            .padding(4)
                     }
                 }
                 .task(id: AppleWeatherService.entitled && settled != nil ? city.map {
@@ -225,12 +237,13 @@ struct DaylightMapView: View {
                                    select: { focus(on: $0, withFeedback: true) })
             } else if let metal {
                 GlobeScene(
-                    camera: camera, sun: sun, resources: metal, layer: layer, weather: forecast?.field,
-                    tiles: forecast?.tiles, satellite: satelliteDetail,
+                    camera: camera, sun: sun, resources: metal, layer: layer,
+                    forecast: forecast, citySample: citySample, satellite: satelliteDetail,
                     instant: date, selectedID: active?.id,
                     select: { location in focus(on: location, withFeedback: true) },
                     input: input, devicePlace: location.place,
-                    zoomIn: { point, size in zoom(by: 2.0, around: point, in: size) }
+                    zoomIn: { point, size in zoom(by: 2.0, around: point, in: size) },
+                    onHover: { hoverLocation = $0 }
                 )
                 .simultaneousGesture(orbitGesture)
             } else if preparing {
@@ -305,7 +318,7 @@ struct DaylightMapView: View {
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(Color.white.opacity(0.9))
                 .frame(width: 22, height: 19)
-                .background(selected ? palette.accent : Color(white: 0.16).opacity(0.88), in: RoundedRectangle(cornerRadius: 5))
+                .background(selected ? palette.accent : Color(white: 0.12).opacity(0.74), in: RoundedRectangle(cornerRadius: 5))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -337,7 +350,7 @@ struct DaylightMapView: View {
             }
         }
         .padding(1)
-        .background(Color(white: 0.16).opacity(0.88), in: RoundedRectangle(cornerRadius: 5))
+        .background(Color(white: 0.12).opacity(0.74), in: RoundedRectangle(cornerRadius: 5))
     }
 
     private var orbitGesture: some Gesture {
@@ -411,7 +424,7 @@ struct DaylightMapView: View {
 
         let zoom = camera.zoom
         let overview = GlobeCamera.overviewZoom
-        let target = abs(zoom - overview) < 0.045
+        let target = abs(zoom - overview) < overview * 0.045
             ? overview : min(zoomLimit, max(GlobeCamera.minimumZoom, zoom))
         if abs(zoom - target) > 0.001 {
             transition(to: camera.magnified(by: target / zoom, around: point, in: size, maximumZoom: zoomLimit))
@@ -536,7 +549,7 @@ struct DaylightMapView: View {
 
     private func focusedCamera(on city: WorldClockLocation) -> GlobeCamera {
         var target = camera.focused(on: city)
-        if layer != .daylight { target.zoom = max(GlobeCamera.overviewZoom, camera.zoom) }
+        target.zoom = max(GlobeCamera.cityZoom, camera.zoom)
         return target
     }
 
@@ -554,8 +567,8 @@ private struct GlobeScene: View {
     let sun: SolarPosition
     let resources: GlobeMetalRenderer.Resources
     let layer: GlobeLayer
-    let weather: AppleWeatherField?
-    let tiles: GlobeTileField?
+    let forecast: GlobeForecast?
+    let citySample: (WorldClockLocation, WeatherSample)?
     let satellite: GlobeSatelliteDetail?
     let instant: Date
     let selectedID: String?
@@ -564,28 +577,53 @@ private struct GlobeScene: View {
     let input: PopupInput
     let devicePlace: WorldClockLocation?
     let zoomIn: (CGPoint, CGSize) -> Void
+    let onHover: ((point: CGPoint, size: CGSize)?) -> Void
 
     var body: some View {
         GeometryReader { geometry in
-            let pins = (WorldClockLocation.locations + [devicePlace].compactMap { $0 }).compactMap { location in
+            let allLocations: [WorldClockLocation] = {
+                var list = WorldClockLocation.locations
+                if let place = devicePlace, !list.contains(where: { $0.id == place.id }) {
+                    list.append(place)
+                }
+                return list
+            }()
+            let pins = allLocations.compactMap { location in
                 camera.project(location, in: geometry.size).map { Pin(location: location, point: $0) }
             }
+            let gaugeItems = weatherGaugePins(from: pins, in: geometry.size)
+            let gaugeIDs = Set(gaugeItems.map(\.pin.id))
             ZStack {
                 GlobeMetalView(camera: camera, sun: sun, resources: resources, layer: layer,
-                               weather: weather, tiles: tiles, satellite: satellite, instant: instant)
+                               weather: forecast?.field, tiles: forecast?.tiles, satellite: satellite, instant: instant)
                     .allowsHitTesting(false)
 
                 if layer != .daylight {
                     GlobePlaceLabels(camera: camera, pins: pins.map { ($0.location.name, $0.point) },
                                      selectedName: pins.first { $0.id == selectedID }?.location.name,
-                                     topLeadingWidth: layer == .precipitation ? 136 : 80)
+                                     topLeadingWidth: layer == .precipitation ? 136 : 80,
+                                     gaugePins: gaugeItems.map { ($0.pin.location.name, $0.pin.point) })
                         .allowsHitTesting(false)
                 }
 
                 ForEach(pins) { pin in
-                    GlobePin(selected: pin.id == selectedID)
-                        .position(pin.point)
-                        .zIndex(pin.id == selectedID ? 1 : 0)
+                    if !gaugeIDs.contains(pin.id) {
+                        GlobePin(selected: pin.id == selectedID)
+                            .position(pin.point)
+                            .zIndex(pin.id == selectedID ? 1 : 0)
+                    }
+                }
+
+                ForEach(gaugeItems) { item in
+                    GlobeWeatherGaugePin(
+                        name: item.pin.location.name,
+                        data: item.data,
+                        selected: item.pin.id == selectedID
+                    ) {
+                        select(item.pin.location)
+                    }
+                    .position(item.pin.point)
+                    .zIndex(item.pin.id == selectedID ? 3 : 2)
                 }
             }
             .background {
@@ -593,9 +631,56 @@ private struct GlobeScene: View {
                     .allowsHitTesting(false)
             }
             .contentShape(Rectangle())
+            .onContinuousHover { phase in
+                switch phase {
+                case .active(let pt):
+                    onHover((pt, geometry.size))
+                case .ended:
+                    onHover(nil)
+                }
+            }
             .gesture(taps(pins: pins, size: geometry.size))
             .accessibilityLabel("Interactive Earth globe with the current day and night boundary")
         }
+    }
+
+    private struct GaugeItem: Identifiable {
+        let pin: Pin
+        let data: GlobeCityPinData
+        var id: String { pin.id }
+    }
+
+    private func weatherGaugePins(from pins: [Pin], in size: CGSize) -> [GaugeItem] {
+        guard layer != .daylight else { return [] }
+        // Prioritize the selected city so it always gets a full gauge pin, then place
+        // non-overlapping gauge pins for all other visible world-clock cities.
+        let ordered = pins.sorted { ($0.id == selectedID ? 0 : 1) < ($1.id == selectedID ? 0 : 1) }
+        var placedRects: [CGRect] = []
+        var result: [GaugeItem] = []
+        let topBarRect = CGRect(x: 0, y: 0, width: layer == .precipitation ? 136 : 80, height: 28)
+        let bottomDockRect = CGRect(x: 0, y: size.height - 38, width: size.width, height: 38)
+        let safeInset = CGRect(origin: .zero, size: size).insetBy(dx: 14, dy: 14)
+
+        for pin in ordered {
+            let isSelected = pin.id == selectedID
+            let sample = citySample?.0 == pin.location ? citySample?.1 : nil
+            guard let data = GlobeCityPinData.build(
+                layer: layer, location: pin.location, forecast: forecast,
+                date: instant, citySample: sample
+            ) else { continue }
+
+            let halfW: CGFloat = isSelected ? 18 : 15
+            let box = CGRect(x: pin.point.x - halfW, y: pin.point.y - 34, width: halfW * 2, height: 46)
+            if !isSelected {
+                guard safeInset.contains(pin.point),
+                      !topBarRect.intersects(box),
+                      !bottomDockRect.intersects(box),
+                      !placedRects.contains(where: { $0.intersects(box) }) else { continue }
+            }
+            placedRects.append(box)
+            result.append(GaugeItem(pin: pin, data: data))
+        }
+        return result
     }
 
     private func taps(pins: [Pin], size: CGSize) -> some Gesture {
