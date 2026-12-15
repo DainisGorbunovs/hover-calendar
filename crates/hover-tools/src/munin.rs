@@ -338,7 +338,7 @@ fn parse_metadata(data: &[u8]) -> Result<Metadata> {
             _ => pb.skip(wt)?,
         }
     }
-    md.cameras.sort_by_key(|c| c.index);
+    // Preserve protobuf wire order so `Pano::camera_indexes` indexes directly into `md.cameras`.
     Ok(md)
 }
 
@@ -871,11 +871,13 @@ async fn export_pano(
                         None
                     }
                 };
-                // Frustum calibration for this face, via the pano's cameraMetadataIndexs.
+                // Frustum calibration for this face: `cameraMetadataIndexs` is a direct 0-based
+                // index into the tile's `cameraMetadataTables` (NOT a match on `c.index`).
                 let profile = p
                     .camera_indexes
                     .get(face as usize)
-                    .and_then(|&ci| cameras.iter().find(|c| c.index == ci));
+                    .and_then(|&ci| cameras.get(ci as usize))
+                    .or_else(|| cameras.iter().find(|c| c.index == face as u64));
                 let (w, h) = match dims {
                     Some(d) => (Some(d.0), Some(d.1)),
                     None => (None, None),

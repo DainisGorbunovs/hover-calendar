@@ -25,6 +25,7 @@ let package = Package(
                 .linkedFramework("ImageIO"),
                 .linkedFramework("Security"),
                 .linkedFramework("SystemConfiguration"),
+                .linkedLibrary("compression"),
                 .unsafeFlags(["-Xlinker", "-force_load", "-Xlinker", rustLib]),
             ]
         ),
@@ -38,6 +39,11 @@ let package = Package(
                 .copy("WeatherBoundaries.geojson"),
                 .copy("GlobePlaces.json"),
             ]
+        ),
+        .executableTarget(
+            name: "LookAround",
+            dependencies: ["HoverCalendarKit"],
+            path: "Sources/LookAround"
         ),
         .testTarget(
             name: "MenuCalendarTests",

@@ -20,8 +20,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 use url::form_urlencoded;
 
-const SECRET_A: &str = "4cjLaD4jGRwlQ9U";
-const SECRET_B: &str = "72xIzEBe0vHBmf9";
+pub(crate) const SECRET_A: &str = "4cjLaD4jGRwlQ9U";
+pub(crate) const SECRET_B: &str = "72xIzEBe0vHBmf9";
 const TILE_SET_VERSION: &str = "10491";
 const HOST: &str = "gspe11-ssl.ls.apple.com";
 

@@ -1,7 +1,7 @@
 //! UniFFI 0.32 bindings exposing `hover-core` to the SwiftUI/Metal macOS app.
 
 use hover_core::{
-    globe, holidays, satellite, solar, weather_endpoint, weather_forecast, weather_scale,
+    globe, holidays, munin, satellite, solar, weather_endpoint, weather_forecast, weather_scale,
     weather_store, weather_tile,
 };
 use std::collections::HashMap;
@@ -800,6 +800,8 @@ pub fn weather_assemble_global_backdrop(
 pub enum HoverFfiError {
     #[error("{message}")]
     Init { message: String },
+    #[error("{message}")]
+    Runtime { message: String },
 }
 
 #[derive(uniffi::Object)]
@@ -903,5 +905,225 @@ impl FfiLiveSatelliteClient {
                 height: d.height,
                 rgba_bytes: d.rgba_bytes,
             })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Apple Maps Look Around ("Munin") offline archive + live progressive streamer
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, uniffi::Record)]
+pub struct FfiMuninTileCoord {
+    pub z: u32,
+    pub x: u32,
+    pub y: u32,
+}
+
+#[derive(Debug, Clone, Copy, uniffi::Record)]
+pub struct FfiMuninFaceCalibration {
+    pub index: u32,
+    pub fov_s_deg: f64,
+    pub fov_h_deg: f64,
+    pub cy_deg: f64,
+    pub yaw_deg: f64,
+    pub pitch_deg: f64,
+    pub roll_deg: f64,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiMuninStop {
+    pub imdata_id: u64,
+    pub build_id: u64,
+    pub timestamp_ms: u64,
+    pub captured_iso: String,
+    pub tile_z: u32,
+    pub tile_x: u32,
+    pub tile_y: u32,
+    pub lat: f64,
+    pub lon: f64,
+    pub heading_deg: f64,
+    pub pitch_deg: f64,
+    pub roll_deg: f64,
+    /// Row-major 3×3 matrix mapping world ENU `(E, N, U)` → rig `(right, up, forward)`.
+    pub enu_to_rig: Vec<f32>,
+    pub min_lod: u32,
+    pub max_lod: u32,
+    pub faces: Vec<FfiMuninFaceCalibration>,
+    pub has_local_imagery: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiMuninTileData {
+    pub z: u32,
+    pub x: u32,
+    pub y: u32,
+    pub stops: Vec<FfiMuninStop>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiMuninMeshInfo {
+    pub pano_id: u64,
+    pub lat: f64,
+    pub lon: f64,
+    pub alt: f64,
+    pub azimuth_curve: Vec<f32>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiMuninDecodedFace {
+    pub face: u32,
+    pub lod: u32,
+    pub width: u32,
+    pub height: u32,
+    /// Top-down RGBA8 sRGB bytes (`4 * width * height`).
+    pub rgba_bytes: Vec<u8>,
+    pub from_cache: bool,
+}
+
+fn map_munin_tile(t: munin::MuninTileData) -> FfiMuninTileData {
+    FfiMuninTileData {
+        z: t.z,
+        x: t.x,
+        y: t.y,
+        stops: t
+            .stops
+            .into_iter()
+            .map(|s| FfiMuninStop {
+                imdata_id: s.imdata_id,
+                build_id: s.build_id,
+                timestamp_ms: s.timestamp_ms,
+                captured_iso: s.captured_iso,
+                tile_z: s.tile_z,
+                tile_x: s.tile_x,
+                tile_y: s.tile_y,
+                lat: s.lat,
+                lon: s.lon,
+                heading_deg: s.heading_deg,
+                pitch_deg: s.pitch_deg,
+                roll_deg: s.roll_deg,
+                enu_to_rig: s.enu_to_rig,
+                min_lod: s.min_lod,
+                max_lod: s.max_lod,
+                faces: s
+                    .faces
+                    .into_iter()
+                    .map(|f| FfiMuninFaceCalibration {
+                        index: f.index,
+                        fov_s_deg: f.fov_s_deg,
+                        fov_h_deg: f.fov_h_deg,
+                        cy_deg: f.cy_deg,
+                        yaw_deg: f.yaw_deg,
+                        pitch_deg: f.pitch_deg,
+                        roll_deg: f.roll_deg,
+                    })
+                    .collect(),
+                has_local_imagery: s.has_local_imagery,
+            })
+            .collect(),
+    }
+}
+
+#[uniffi::export]
+pub fn munin_latlon_to_tile(lat: f64, lon: f64, zoom: u32) -> FfiMuninTileCoord {
+    let (x, y) = munin::latlon_to_tile(lat, lon, zoom);
+    FfiMuninTileCoord { z: zoom, x, y }
+}
+
+#[uniffi::export]
+pub fn munin_haversine_meters(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    munin::haversine_meters(lat1, lon1, lat2, lon2)
+}
+
+#[uniffi::export]
+pub fn munin_bearing_degrees(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    munin::bearing_degrees(lat1, lon1, lat2, lon2)
+}
+
+#[derive(uniffi::Object)]
+pub struct FfiLiveMuninClient {
+    inner: munin::LiveMuninClient,
+}
+
+#[uniffi::export]
+impl FfiLiveMuninClient {
+    #[uniffi::constructor]
+    pub fn new(archive_roots: Vec<String>) -> Result<Self, HoverFfiError> {
+        let roots = archive_roots.into_iter().map(PathBuf::from).collect();
+        let inner = munin::LiveMuninClient::new(roots)
+            .map_err(|message| HoverFfiError::Init { message })?;
+        Ok(Self { inner })
+    }
+
+    pub fn add_archive_root(&self, root: String) {
+        self.inner.add_archive_root(PathBuf::from(root));
+    }
+
+    pub fn scan_archives(&self) -> Vec<FfiMuninTileData> {
+        self.inner
+            .scan_archives()
+            .into_iter()
+            .map(map_munin_tile)
+            .collect()
+    }
+
+    pub fn load_tile(&self, z: u32, x: u32, y: u32) -> Result<FfiMuninTileData, HoverFfiError> {
+        self.inner
+            .load_tile(z, x, y)
+            .map(map_munin_tile)
+            .map_err(|message| HoverFfiError::Runtime { message })
+    }
+
+    pub fn load_tile_at(&self, lat: f64, lon: f64) -> Result<FfiMuninTileData, HoverFfiError> {
+        self.inner
+            .load_tile_at(lat, lon)
+            .map(map_munin_tile)
+            .map_err(|message| HoverFfiError::Runtime { message })
+    }
+
+    pub fn fetch_pano_faces(
+        &self,
+        imdata_id: u64,
+        build_id: u64,
+        tile_z: u32,
+        tile_x: u32,
+        tile_y: u32,
+        lod: u32,
+    ) -> Result<Vec<FfiMuninDecodedFace>, HoverFfiError> {
+        self.inner
+            .fetch_pano_faces(imdata_id, build_id, tile_z, tile_x, tile_y, lod)
+            .map(|faces| {
+                faces
+                    .into_iter()
+                    .map(|f| FfiMuninDecodedFace {
+                        face: f.face,
+                        lod: f.lod,
+                        width: f.width,
+                        height: f.height,
+                        rgba_bytes: f.rgba_bytes,
+                        from_cache: f.from_cache,
+                    })
+                    .collect()
+            })
+            .map_err(|message| HoverFfiError::Runtime { message })
+    }
+
+    pub fn fetch_pano_mesh_info(
+        &self,
+        imdata_id: u64,
+        build_id: u64,
+        tile_z: u32,
+        tile_x: u32,
+        tile_y: u32,
+    ) -> Result<FfiMuninMeshInfo, HoverFfiError> {
+        self.inner
+            .fetch_pano_mesh_info(imdata_id, build_id, tile_z, tile_x, tile_y)
+            .map(|m| FfiMuninMeshInfo {
+                pano_id: m.pano_id,
+                lat: m.lat,
+                lon: m.lon,
+                alt: m.alt,
+                azimuth_curve: m.azimuth_curve,
+            })
+            .map_err(|message| HoverFfiError::Runtime { message })
     }
 }

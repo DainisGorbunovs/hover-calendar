@@ -1,0 +1,931 @@
+import AppKit
+import CoreLocation
+import Foundation
+import HoverCalendarKit
+import Metal
+import SwiftUI
+import simd
+
+@MainActor
+final class LookAroundStore: ObservableObject {
+    let renderer: LookAroundPanoramaRenderer
+    private let client: FfiLiveMuninClient
+    private weak var mtkView: InteractiveLookAroundMTKView?
+
+    @Published var tilesByKey: [String: [LookAroundStop]] = [:]
+    @Published var allStops: [LookAroundStop] = []
+    @Published var stopsRevision: Int = 0
+    @Published var activeStop: LookAroundStop?
+    @Published var comparisonStop: LookAroundStop?
+    @Published var availableEras: [TimeTravelEra] = []
+    @Published var nearbyTargets: [NearbyStepTarget] = []
+
+    @Published var camera = LookAroundCamera()
+    @Published var splitCompareEnabled = false
+    @Published var splitPosition: Double = 0.5
+    @Published var debugSeams = false
+    @Published var showMapSidebar = true
+
+    @Published var loadedLod: UInt32?
+    @Published var activeMeshAlt: Double?
+    @Published var hoverDistanceMeters: Double?
+    @Published var isLoadingTile = false
+    @Published var isLoadingPano = false
+    @Published var statusText = "Ready"
+    @Published var errorMessage: String?
+
+    @Published var mapRecenterToken: Int = 0
+    @Published var mapFocusCoordinate = CLLocationCoordinate2D(latitude: 51.360616, longitude: -0.190938)
+
+    /// Direct low-latency callback into MapKit's GPU-rotated FOV cone annotation (0.01ms, zero redraw).
+    var onLiveCameraHeadingChanged: ((Double, Double) -> Void)?
+
+    var primarySlot: LoadedPanoSlot?
+    var secondarySlot: LoadedPanoSlot?
+
+    private var panoLoadTask: Task<Void, Never>?
+    private var meshLoadTask: Task<Void, Never>?
+    private var compareLoadTask: Task<Void, Never>?
+    private var tileLoadTask: Task<Void, Never>?
+
+    // Smooth inertia + 3D perspective glide cross-fade state (driven on VSync render tick).
+    private var velHeading = 0.0
+    private var velPitch = 0.0
+    private var crossFadeProgress: Float = 0.0
+    private var isCrossFading = false
+    private var isWalkGlide = false
+
+    private var lastHudSyncTime: CFTimeInterval = 0
+    private var lastHoverSyncTime: CFTimeInterval = 0
+    private var activeMeshCurve: [Float] = []
+
+    private var loadedTileKeys: Set<String> = []
+    private var enrichedTileKeys: Set<String> = []
+
+    var isCoasting: Bool {
+        abs(velHeading) > 0.4 || abs(velPitch) > 0.4
+    }
+
+    init() {
+        guard let renderer = LookAroundPanoramaRenderer() else {
+            fatalError("Metal device unavailable for Look Around viewer")
+        }
+        self.renderer = renderer
+
+        let roots = Self.discoverArchiveRoots()
+        do {
+            self.client = try FfiLiveMuninClient(archiveRoots: roots)
+        } catch {
+            fatalError("Failed to initialize Look Around engine: \(error)")
+        }
+
+        renderer.onFrameTick = { [weak self] dt in
+            MainActor.assumeIsolated {
+                self?.advanceAnimation(dt: dt) ?? false
+            }
+        }
+    }
+
+    static func discoverArchiveRoots() -> [String] {
+        var roots: [String] = []
+        let fm = FileManager.default
+        let candidates: [URL] = [
+            URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent("tools/look-around"),
+            URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("tools/look-around"),
+            Bundle.main.bundleURL
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("tools/look-around"),
+        ]
+        for url in candidates {
+            let std = url.standardizedFileURL.path
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: std, isDirectory: &isDir), isDir.boolValue, !roots.contains(std) {
+                roots.append(std)
+            }
+        }
+        return roots
+    }
+
+    func attach(mtkView: InteractiveLookAroundMTKView) {
+        self.mtkView = mtkView
+        mtkView.syncDiscreteStateFromStore()
+    }
+
+    func bootstrap() {
+        let archived = client.scanArchives()
+        for tile in archived {
+            mergeTile(tile)
+        }
+
+        if let sutton2026 = allStops.first(where: { $0.imdataId == 13_061_436_854_452_084_163 }) {
+            selectStop(sutton2026, alignHeadingToRig: true, recenterMap: true)
+            enrichTileInBackground(z: sutton2026.tileZ, x: sutton2026.tileX, y: sutton2026.tileY)
+        } else if let localFirst = allStops.first(where: { $0.hasLocalImagery }) {
+            selectStop(localFirst, alignHeadingToRig: true, recenterMap: true)
+            enrichTileInBackground(z: localFirst.tileZ, x: localFirst.tileX, y: localFirst.tileY)
+        } else {
+            explore(lat: 51.360616, lon: -0.190938, label: "Sutton High Street")
+        }
+    }
+
+    func openArchiveFolder() {
+        let panel = NSOpenPanel()
+        panel.title = "Open Look Around Export Folder"
+        panel.message = "Choose a folder containing <z>_<x>_<y> Look Around exports (e.g. tools/look-around)."
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url {
+            client.addArchiveRoot(root: url.path)
+            let tiles = client.scanArchives()
+            for t in tiles { mergeTile(t) }
+            if let first = tiles.first?.stops.first(where: { $0.hasLocalImagery }) ?? tiles.first?.stops.first {
+                selectStop(LookAroundStop(first), alignHeadingToRig: true, recenterMap: true)
+            }
+        }
+    }
+
+    // MARK: - Tile Discovery & Exploration
+
+    func explore(preset: LookAroundPreset) {
+        explore(lat: preset.lat, lon: preset.lon, label: preset.name)
+    }
+
+    func explore(lat: Double, lon: Double, label: String? = nil, keepHeading: Bool = false) {
+        errorMessage = nil
+        isLoadingTile = true
+        statusText = label.map { "Finding Look Around near \($0)…" }
+            ?? String(format: "Finding Look Around at %.5f, %.5f…", lat, lon)
+        mapFocusCoordinate = CLLocationCoordinate2D(latitude: lat, longitude: lon)
+        mapRecenterToken += 1
+
+        tileLoadTask?.cancel()
+        let munin = client
+        tileLoadTask = Task {
+            let result = await Task.detached(priority: .userInitiated) { () -> Result<FfiMuninTileData, Error> in
+                do {
+                    return .success(try munin.loadTileAt(lat: lat, lon: lon))
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+
+            guard !Task.isCancelled else { return }
+            self.isLoadingTile = false
+            switch result {
+            case .success(let tile):
+                self.enrichedTileKeys.insert("\(tile.z)/\(tile.x)/\(tile.y)")
+                self.mergeTile(tile)
+                let stops = tile.stops.map(LookAroundStop.init)
+                if let nearest = Self.nearestStop(toLat: lat, lon: lon, in: stops, preferLatest: true) {
+                    self.selectStop(
+                        nearest,
+                        alignHeadingToRig: !keepHeading,
+                        recenterMap: !keepHeading,
+                        glide: keepHeading
+                    )
+                } else {
+                    self.errorMessage = "No capture stops found in tile \(tile.z)/\(tile.x)/\(tile.y)."
+                }
+            case .failure(let err):
+                self.errorMessage = err.localizedDescription
+                self.statusText = "No coverage at tapped point"
+            }
+        }
+    }
+
+    private func enrichTileInBackground(z: UInt32, x: UInt32, y: UInt32) {
+        let key = "\(z)/\(x)/\(y)"
+        guard !enrichedTileKeys.contains(key) else { return }
+        enrichedTileKeys.insert(key)
+        let munin = client
+        Task {
+            let tile = await Task.detached(priority: .utility) {
+                try? munin.loadTile(z: z, x: x, y: y)
+            }.value
+            guard let tile else { return }
+            self.mergeTile(tile)
+            if let cur = self.activeStop,
+               let refreshed = self.allStops.first(where: { $0.imdataId == cur.imdataId })
+            {
+                self.activeStop = refreshed
+                self.recomputeNeighborsAndEras(for: refreshed)
+                if let slot = self.primarySlot, slot.stop.imdataId == refreshed.imdataId {
+                    self.primarySlot = LoadedPanoSlot(
+                        stop: refreshed,
+                        lod: slot.lod,
+                        textures: slot.textures,
+                        fromCache: slot.fromCache
+                    )
+                    self.mtkView?.syncDiscreteStateFromStore()
+                }
+            }
+        }
+    }
+
+    private func mergeTile(_ ffiTile: FfiMuninTileData) {
+        let key = "\(ffiTile.z)/\(ffiTile.x)/\(ffiTile.y)"
+        let incoming = ffiTile.stops.map(LookAroundStop.init)
+        var byId: [UInt64: LookAroundStop] = [:]
+        for existing in tilesByKey[key] ?? [] {
+            byId[existing.imdataId] = existing
+        }
+        for stop in incoming {
+            if let prev = byId[stop.imdataId], prev.hasLocalImagery && !stop.hasLocalImagery {
+                if stop.buildId != 0 {
+                    byId[stop.imdataId] = stop
+                }
+            } else {
+                byId[stop.imdataId] = stop
+            }
+        }
+        tilesByKey[key] = Array(byId.values).sorted {
+            if $0.timestampMs != $1.timestampMs { return $0.timestampMs > $1.timestampMs }
+            return $0.imdataId < $1.imdataId
+        }
+        loadedTileKeys.insert(key)
+        allStops = tilesByKey.values.flatMap { $0 }
+        stopsRevision += 1
+        if let cur = activeStop {
+            recomputeNeighborsAndEras(for: cur)
+        }
+    }
+
+    // MARK: - Stop Selection, Progressive Streaming & MCP4 Depth Info
+
+    func selectStop(
+        _ stop: LookAroundStop,
+        alignHeadingToRig: Bool = false,
+        recenterMap: Bool = false,
+        preserveSplitCompare: Bool = false,
+        glide: Bool = false
+    ) {
+        errorMessage = nil
+        let previousSlot = primarySlot
+        activeStop = stop
+        activeMeshCurve = []
+        activeMeshAlt = nil
+        hoverDistanceMeters = nil
+        renderer.walkHoverTarget = nil
+
+        mapFocusCoordinate = stop.coordinate
+        if recenterMap {
+            mapRecenterToken += 1
+        }
+        if alignHeadingToRig {
+            camera.headingDeg = stop.headingDeg
+            camera.pitchDeg = 1.0
+            camera.normalize()
+            renderer.camera = camera
+            onLiveCameraHeadingChanged?(camera.headingDeg, camera.fovDeg)
+        }
+        if !preserveSplitCompare {
+            splitCompareEnabled = false
+            comparisonStop = nil
+        }
+
+        recomputeNeighborsAndEras(for: stop)
+        enrichTileInBackground(z: stop.tileZ, x: stop.tileX, y: stop.tileY)
+
+        if !splitCompareEnabled, let prev = previousSlot, prev.stop.imdataId != stop.imdataId {
+            secondarySlot = prev
+            crossFadeProgress = 1.0
+            isCrossFading = true
+            isWalkGlide = glide
+            renderer.secondarySlot = prev
+            renderer.crossFade = 1.0
+        }
+
+        loadPanoFaces(for: stop, intoComparisonSlot: false)
+        loadMeshInfo(for: stop)
+    }
+
+    private func loadMeshInfo(for stop: LookAroundStop) {
+        let targetId = stop.imdataId
+        let munin = client
+        meshLoadTask?.cancel()
+        meshLoadTask = Task {
+            let info = await Task.detached(priority: .utility) {
+                try? munin.fetchPanoMeshInfo(
+                    imdataId: stop.imdataId,
+                    buildId: stop.buildId,
+                    tileZ: stop.tileZ,
+                    tileX: stop.tileX,
+                    tileY: stop.tileY
+                )
+            }.value
+            guard !Task.isCancelled, self.activeStop?.imdataId == targetId, let info else { return }
+            self.activeMeshAlt = info.alt
+            self.activeMeshCurve = info.azimuthCurve
+        }
+    }
+
+    func switchToEra(_ era: TimeTravelEra) {
+        guard era.stop.imdataId != activeStop?.imdataId else { return }
+        if splitCompareEnabled {
+            let oldActive = activeStop
+            selectStop(era.stop, alignHeadingToRig: false, recenterMap: false, preserveSplitCompare: true)
+            if let old = oldActive, old.eraKey != era.eraKey {
+                loadComparisonStop(old)
+            }
+        } else {
+            selectStop(era.stop, alignHeadingToRig: false, recenterMap: false)
+        }
+    }
+
+    func toggleSplitCompare() {
+        guard let active = activeStop else { return }
+        if splitCompareEnabled {
+            splitCompareEnabled = false
+            comparisonStop = nil
+            secondarySlot = nil
+            mtkView?.syncDiscreteStateFromStore()
+            return
+        }
+        guard let otherEra = availableEras.first(where: { $0.eraKey != active.eraKey }) else {
+            return
+        }
+        splitCompareEnabled = true
+        renderer.walkHoverTarget = nil
+        hoverDistanceMeters = nil
+        loadComparisonStop(otherEra.stop)
+    }
+
+    func loadComparisonStop(_ stop: LookAroundStop) {
+        comparisonStop = stop
+        isCrossFading = false
+        isWalkGlide = false
+        crossFadeProgress = 0.0
+        renderer.glideZoomScale = 1.0
+        loadPanoFaces(for: stop, intoComparisonSlot: true)
+    }
+
+    private func loadPanoFaces(for stop: LookAroundStop, intoComparisonSlot: Bool) {
+        let targetId = stop.imdataId
+        let munin = client
+        let renderer = self.renderer
+        let minLod = stop.minLod > 0 ? stop.minLod : 2
+        let maxLod = stop.maxLod >= minLod ? stop.maxLod : 7
+
+        if intoComparisonSlot {
+            compareLoadTask?.cancel()
+        } else {
+            panoLoadTask?.cancel()
+            isLoadingPano = true
+            statusText = stop.hasLocalImagery
+                ? "Loading \(stop.shortDateLabel) (local)…"
+                : "Streaming \(stop.shortDateLabel)…"
+        }
+
+        let task = Task {
+            if !stop.hasLocalImagery && maxLod > minLod {
+                let previewRes = await Task.detached(priority: .userInitiated) {
+                    try? munin.fetchPanoFaces(
+                        imdataId: stop.imdataId,
+                        buildId: stop.buildId,
+                        tileZ: stop.tileZ,
+                        tileX: stop.tileX,
+                        tileY: stop.tileY,
+                        lod: maxLod
+                    )
+                }.value
+
+                if !Task.isCancelled, let faces = previewRes, !faces.isEmpty {
+                    let slot = Self.uploadTextures(stop: stop, lod: maxLod, faces: faces, renderer: renderer)
+                    self.applyLoadedSlot(slot, targetId: targetId, isComparison: intoComparisonSlot)
+                }
+            }
+
+            guard !Task.isCancelled else { return }
+
+            let hdRes = await Task.detached(priority: .userInitiated) { () -> Result<[FfiMuninDecodedFace], Error> in
+                do {
+                    return .success(
+                        try munin.fetchPanoFaces(
+                            imdataId: stop.imdataId,
+                            buildId: stop.buildId,
+                            tileZ: stop.tileZ,
+                            tileX: stop.tileX,
+                            tileY: stop.tileY,
+                            lod: minLod
+                        )
+                    )
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+
+            guard !Task.isCancelled else { return }
+            switch hdRes {
+            case .success(let faces):
+                let slot = Self.uploadTextures(stop: stop, lod: minLod, faces: faces, renderer: renderer)
+                self.applyLoadedSlot(slot, targetId: targetId, isComparison: intoComparisonSlot)
+                if !intoComparisonSlot {
+                    self.isLoadingPano = false
+                    self.statusText = "\(stop.fullDateLabel) · LOD \(minLod)\(slot.fromCache ? " (cached)" : "")"
+                }
+            case .failure(let err):
+                if !intoComparisonSlot {
+                    self.isLoadingPano = false
+                    self.errorMessage = err.localizedDescription
+                    self.statusText = "Failed to load panorama"
+                }
+            }
+        }
+
+        if intoComparisonSlot {
+            compareLoadTask = task
+        } else {
+            panoLoadTask = task
+        }
+    }
+
+    private nonisolated static func uploadTextures(
+        stop: LookAroundStop,
+        lod: UInt32,
+        faces: [FfiMuninDecodedFace],
+        renderer: LookAroundPanoramaRenderer
+    ) -> LoadedPanoSlot {
+        var textures = [MTLTexture?](repeating: nil, count: 6)
+        var allCached = true
+        for face in faces {
+            let idx = Int(face.face)
+            guard idx >= 0, idx < 6 else { continue }
+            allCached = allCached && face.fromCache
+            textures[idx] = renderer.makeTexture(
+                width: Int(face.width),
+                height: Int(face.height),
+                rgbaBytes: face.rgbaBytes
+            )
+        }
+        return LoadedPanoSlot(stop: stop, lod: lod, textures: textures, fromCache: allCached)
+    }
+
+    private func applyLoadedSlot(_ slot: LoadedPanoSlot, targetId: UInt64, isComparison: Bool) {
+        if isComparison {
+            guard comparisonStop?.imdataId == targetId else { return }
+            secondarySlot = slot
+            mtkView?.syncDiscreteStateFromStore()
+        } else {
+            guard activeStop?.imdataId == targetId else { return }
+            primarySlot = slot
+            loadedLod = slot.lod
+            mtkView?.syncDiscreteStateFromStore()
+            if isCrossFading {
+                mtkView?.startAnimating()
+            }
+        }
+    }
+
+    // MARK: - 3D Road-Plane Raycasting & Click-to-Walk Anywhere on the Street
+
+    /// Intersects a 3D world-ENU ray with the local road surface (`z ≈ -2.65m`, modulated by
+    /// rig slope / MCP4 `la_data`) and snaps to the nearest walkable Look Around capture stop.
+    func resolveWalkTarget(forRayEnu ray: SIMD3<Double>) -> WalkHoverTarget? {
+        guard let cur = activeStop else { return nil }
+        // Only project onto road/sidewalk below horizon (avoid sky/upper building walls).
+        guard ray.z < -0.022 && ray.z > -0.92 else { return nil }
+
+        // Apple Maps survey vehicle mast height (~2.65 m above asphalt), lightly corrected
+        // for local road pitch along the viewing bearing.
+        let bearing = Self.headingFromEnu(east: ray.x, north: ray.y)
+        let pitchAlong = cur.pitchDeg * cos((bearing - cur.headingDeg) * .pi / 180.0)
+        let effectiveSlope = tan(max(min(pitchAlong, 8.0), -8.0) * .pi / 180.0)
+        let camHeight = 2.65
+        let denom = (-ray.z) + hypot(ray.x, ray.y) * effectiveSlope
+        guard denom > 0.018 else { return nil }
+
+        let t = min(max(camHeight / denom, 3.0), 110.0)
+        let hitE = ray.x * t
+        let hitN = ray.y * t
+        let hitDist = hypot(hitE, hitN)
+        guard hitDist >= 3.0 && hitDist <= 115.0 else { return nil }
+
+        let metersPerDegLat = 111_320.0
+        let metersPerDegLon = max(111_320.0 * cos(cur.lat * .pi / 180.0), 1000.0)
+        let hitLat = cur.lat + hitN / metersPerDegLat
+        let hitLon = cur.lon + hitE / metersPerDegLon
+
+        // Find the closest capture stop near the clicked ground point (preferring active era).
+        let snapRadius = max(14.0, hitDist * 0.36)
+        var bestSameEra: (LookAroundStop, Double)?
+        var bestAnyEra: (LookAroundStop, Double)?
+
+        for stop in allStops {
+            guard stop.imdataId != cur.imdataId else { continue }
+            let dE = (stop.lon - cur.lon) * metersPerDegLon
+            let dN = (stop.lat - cur.lat) * metersPerDegLat
+            let distFromHit = hypot(dE - hitE, dN - hitN)
+            guard distFromHit <= snapRadius else { continue }
+            if stop.eraKey == cur.eraKey {
+                if bestSameEra == nil || distFromHit < bestSameEra!.1 {
+                    bestSameEra = (stop, distFromHit)
+                }
+            }
+            if bestAnyEra == nil || distFromHit < bestAnyEra!.1 {
+                bestAnyEra = (stop, distFromHit)
+            }
+        }
+
+        if let snapped = bestSameEra?.0 ?? bestAnyEra?.0 {
+            let sE = (snapped.lon - cur.lon) * metersPerDegLon
+            let sN = (snapped.lat - cur.lat) * metersPerDegLat
+            let sDist = hypot(sE, sN)
+            let sBrg = Self.headingFromEnu(east: sE, north: sN)
+            // Keep the road disc gliding smoothly under the cursor on the asphalt while targeting
+            // the snapped stop (or right on the road centerline).
+            return WalkHoverTarget(
+                stop: snapped,
+                lat: snapped.lat,
+                lon: snapped.lon,
+                enuOffset: SIMD3<Float>(Float(hitE), Float(hitN), Float(-camHeight)),
+                distanceMeters: sDist,
+                bearingDeg: sBrg
+            )
+        }
+
+        // If hovering beyond the edge of the loaded z17 tile along a road, allow clicking to
+        // auto-load the neighboring Look Around tile seamlessly!
+        let tile = muninLatlonToTile(lat: hitLat, lon: hitLon, zoom: 17)
+        let key = "\(tile.z)/\(tile.x)/\(tile.y)"
+        if !enrichedTileKeys.contains(key) {
+            return WalkHoverTarget(
+                stop: nil,
+                lat: hitLat,
+                lon: hitLon,
+                enuOffset: SIMD3<Float>(Float(hitE), Float(hitN), Float(-camHeight)),
+                distanceMeters: hitDist,
+                bearingDeg: bearing
+            )
+        }
+
+        return nil
+    }
+
+    func walk(to target: WalkHoverTarget) {
+        stopInertia()
+        if let stop = target.stop {
+            selectStop(stop, alignHeadingToRig: false, recenterMap: false, glide: true)
+        } else {
+            explore(lat: target.lat, lon: target.lon, keepHeading: true)
+        }
+    }
+
+    func updateHoverHint(_ target: WalkHoverTarget?) {
+        let now = CACurrentMediaTime()
+        if target == nil {
+            if hoverDistanceMeters != nil {
+                hoverDistanceMeters = nil
+            }
+            return
+        }
+        guard now - lastHoverSyncTime >= 0.06 else { return }
+        lastHoverSyncTime = now
+        hoverDistanceMeters = target?.distanceMeters
+    }
+
+    // MARK: - Street Stepping & Time Travel Analysis
+
+    func stepForward() {
+        step(towardHeading: renderer.camera.headingDeg)
+    }
+
+    func stepBackward() {
+        step(towardHeading: (renderer.camera.headingDeg + 180.0).truncatingRemainder(dividingBy: 360.0))
+    }
+
+    func step(towardHeading targetHeading: Double) {
+        guard let cur = activeStop else { return }
+        let candidates = allStops.compactMap { stop -> (LookAroundStop, Double, Double, Bool)? in
+            guard stop.imdataId != cur.imdataId else { return nil }
+            let dist = muninHaversineMeters(
+                lat1: cur.lat,
+                lon1: cur.lon,
+                lat2: stop.lat,
+                lon2: stop.lon
+            )
+            guard dist >= 3.0, dist <= 90.0 else { return nil }
+            let brg = muninBearingDegrees(
+                lat1: cur.lat,
+                lon1: cur.lon,
+                lat2: stop.lat,
+                lon2: stop.lon
+            )
+            let diff = abs(Self.signedAngleDelta(from: targetHeading, to: brg))
+            guard diff <= 52.0 else { return nil }
+            return (stop, dist, diff, stop.eraKey == cur.eraKey)
+        }
+
+        let best = candidates.min { a, b in
+            if a.3 != b.3 { return a.3 && !b.3 }
+            let scoreA = a.2 * 0.8 + abs(a.1 - 16.0) * 0.65
+            let scoreB = b.2 * 0.8 + abs(b.1 - 16.0) * 0.65
+            return scoreA < scoreB
+        }
+
+        if let next = best?.0 {
+            selectStop(next, alignHeadingToRig: false, recenterMap: false, glide: true)
+        } else {
+            let (nextLat, nextLon) = Self.offsetCoordinate(
+                lat: cur.lat,
+                lon: cur.lon,
+                bearingDeg: targetHeading,
+                distanceMeters: 40.0
+            )
+            let nextTile = muninLatlonToTile(lat: nextLat, lon: nextLon, zoom: 17)
+            let key = "\(nextTile.z)/\(nextTile.x)/\(nextTile.y)"
+            if !enrichedTileKeys.contains(key) {
+                explore(lat: nextLat, lon: nextLon, keepHeading: true)
+            } else {
+                statusText = "End of street coverage in this direction"
+            }
+        }
+    }
+
+    private func recomputeNeighborsAndEras(for cur: LookAroundStop) {
+        var bestByEra: [String: (LookAroundStop, Double)] = [:]
+        for stop in allStops {
+            let dist = muninHaversineMeters(
+                lat1: cur.lat,
+                lon1: cur.lon,
+                lat2: stop.lat,
+                lon2: stop.lon
+            )
+            guard dist <= 70.0 else { continue }
+            let key = stop.eraKey
+            if stop.imdataId == cur.imdataId {
+                bestByEra[key] = (stop, 0.0)
+            } else if let prev = bestByEra[key] {
+                if prev.0.imdataId != cur.imdataId && dist < prev.1 {
+                    bestByEra[key] = (stop, dist)
+                }
+            } else {
+                bestByEra[key] = (stop, dist)
+            }
+        }
+        availableEras = bestByEra.map { key, pair in
+            TimeTravelEra(
+                eraKey: key,
+                label: pair.0.shortDateLabel,
+                year: pair.0.captureYear,
+                stop: pair.0,
+                distanceMeters: pair.1
+            )
+        }
+        .sorted { $0.stop.timestampMs > $1.stop.timestampMs }
+
+        let nearby = allStops.compactMap { stop -> NearbyStepTarget? in
+            guard stop.imdataId != cur.imdataId else { return nil }
+            let dist = muninHaversineMeters(
+                lat1: cur.lat,
+                lon1: cur.lon,
+                lat2: stop.lat,
+                lon2: stop.lon
+            )
+            guard dist >= 3.5, dist <= 55.0 else { return nil }
+            let brg = muninBearingDegrees(
+                lat1: cur.lat,
+                lon1: cur.lon,
+                lat2: stop.lat,
+                lon2: stop.lon
+            )
+            let diff = Self.signedAngleDelta(from: renderer.camera.headingDeg, to: brg)
+            return NearbyStepTarget(
+                stop: stop,
+                distanceMeters: dist,
+                bearingDeg: brg,
+                angleDiffDeg: diff
+            )
+        }
+        .sorted {
+            let sameA = $0.stop.eraKey == cur.eraKey
+            let sameB = $1.stop.eraKey == cur.eraKey
+            if sameA != sameB { return sameA }
+            return $0.distanceMeters < $1.distanceMeters
+        }
+        nearbyTargets = Array(nearby.prefix(6))
+    }
+
+    // MARK: - Live Zero-Lag Camera Sync & Smooth Inertia
+
+    /// Called during 120fps mouse/trackpad drag. Rotates the MapKit FOV cone immediately on GPU
+    /// and throttles SwiftUI HUD publishing to ~20Hz so SwiftUI never chokes drag events.
+    func notifyLiveCamera(_ live: LookAroundCamera, forceHUD: Bool) {
+        onLiveCameraHeadingChanged?(live.headingDeg, live.fovDeg)
+        let now = CACurrentMediaTime()
+        if forceHUD || (now - lastHudSyncTime >= 0.05) {
+            lastHudSyncTime = now
+            camera = live
+        }
+    }
+
+    func startInertia(velHeading: Double, velPitch: Double) {
+        self.velHeading = velHeading
+        self.velPitch = velPitch
+    }
+
+    func stopInertia() {
+        velHeading = 0
+        velPitch = 0
+    }
+
+    func nudgeCamera(dHeading: Double, dPitch: Double) {
+        stopInertia()
+        renderer.camera.headingDeg += dHeading
+        renderer.camera.pitchDeg += dPitch
+        renderer.camera.normalize()
+        notifyLiveCamera(renderer.camera, forceHUD: true)
+        mtkView?.requestImmediateRedraw()
+    }
+
+    func zoomFov(delta: Double) {
+        stopInertia()
+        renderer.camera.fovDeg += delta
+        renderer.camera.normalize()
+        notifyLiveCamera(renderer.camera, forceHUD: true)
+        mtkView?.requestImmediateRedraw()
+    }
+
+    func faceNorth() {
+        stopInertia()
+        renderer.camera.headingDeg = 0.0
+        renderer.camera.pitchDeg = 0.0
+        renderer.camera.normalize()
+        notifyLiveCamera(renderer.camera, forceHUD: true)
+        mtkView?.requestImmediateRedraw()
+    }
+
+    func resetView() {
+        stopInertia()
+        renderer.camera.headingDeg = activeStop?.headingDeg ?? 0.0
+        renderer.camera.pitchDeg = 1.0
+        renderer.camera.fovDeg = 78.0
+        renderer.camera.normalize()
+        notifyLiveCamera(renderer.camera, forceHUD: true)
+        mtkView?.requestImmediateRedraw()
+    }
+
+    private func advanceAnimation(dt: CFTimeInterval) -> Bool {
+        var needsMore = false
+
+        if abs(velHeading) > 0.4 || abs(velPitch) > 0.4 {
+            renderer.camera.headingDeg += velHeading * dt
+            renderer.camera.pitchDeg += velPitch * dt
+            renderer.camera.normalize()
+            let decay = pow(0.004, dt)
+            velHeading *= decay
+            velPitch *= decay
+            notifyLiveCamera(renderer.camera, forceHUD: false)
+            needsMore = true
+        } else if velHeading != 0 || velPitch != 0 {
+            velHeading = 0
+            velPitch = 0
+            notifyLiveCamera(renderer.camera, forceHUD: true)
+        }
+
+        if isCrossFading {
+            let duration: Float = isWalkGlide ? 0.34 : 0.24
+            crossFadeProgress -= Float(dt) / duration
+            if crossFadeProgress <= 0 {
+                crossFadeProgress = 0
+                isCrossFading = false
+                isWalkGlide = false
+                renderer.glideZoomScale = 1.0
+                if !splitCompareEnabled {
+                    secondarySlot = nil
+                    renderer.secondarySlot = nil
+                }
+            } else {
+                // Smooth perspective push-in during street walk glide, relaxing gently on arrival.
+                if isWalkGlide {
+                    let t = 1.0 - crossFadeProgress
+                    let bell = sin(t * .pi)
+                    renderer.glideZoomScale = 1.0 - 0.08 * bell
+                } else {
+                    renderer.glideZoomScale = 1.0
+                }
+                needsMore = true
+            }
+            renderer.crossFade = crossFadeProgress
+        }
+
+        return needsMore
+    }
+
+    // MARK: - Headless Visual Verification Snapshots
+
+    func renderPreviewSuite(to outputDir: URL) -> Bool {
+        try? FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
+        let archived = client.scanArchives()
+        for t in archived { mergeTile(t) }
+        guard
+            let sutton2026 = allStops.first(where: { $0.imdataId == 13_061_436_854_452_084_163 }),
+            let faces2026 = try? client.fetchPanoFaces(
+                imdataId: sutton2026.imdataId,
+                buildId: sutton2026.buildId,
+                tileZ: sutton2026.tileZ,
+                tileX: sutton2026.tileX,
+                tileY: sutton2026.tileY,
+                lod: sutton2026.minLod
+            )
+        else {
+            NSLog("renderPreviewSuite: Sutton 2026 local archive not found")
+            return false
+        }
+
+        let slot2026 = Self.uploadTextures(
+            stop: sutton2026,
+            lod: sutton2026.minLod,
+            faces: faces2026,
+            renderer: renderer
+        )
+        renderer.primarySlot = slot2026
+        renderer.secondarySlot = nil
+        renderer.splitCompare = false
+        renderer.crossFade = 0
+        renderer.glideZoomScale = 1.0
+        renderer.debugSeams = false
+
+        // 1. Wide window (map closed, 1440x820, aspect 1.76) with 3D road-surface hover disc!
+        renderer.camera = LookAroundCamera(headingDeg: 102.0, pitchDeg: 1.0, fovDeg: 78.0)
+        renderer.walkHoverTarget = WalkHoverTarget(
+            stop: sutton2026,
+            lat: sutton2026.lat,
+            lon: sutton2026.lon,
+            enuOffset: SIMD3<Float>(16.0, -3.5, -2.65),
+            distanceMeters: 16.4,
+            bearingDeg: 102.0
+        )
+        var ok = renderer.renderOffscreenPNG(
+            width: 1440,
+            height: 820,
+            to: outputDir.appendingPathComponent("sutton-2026-wide-walkdisc.png")
+        )
+        renderer.walkHoverTarget = nil
+
+        // 2. Narrow split-window (map open, 960x760, aspect 1.26) verifying matching proportions!
+        ok = ok && renderer.renderOffscreenPNG(
+            width: 960,
+            height: 760,
+            to: outputDir.appendingPathComponent("sutton-2026-split-aspect.png")
+        )
+
+        return ok
+    }
+
+    // MARK: - Geodesic Helpers
+
+    private static func headingFromEnu(east: Double, north: Double) -> Double {
+        var h = atan2(east, north) * 180.0 / .pi
+        if h < 0 { h += 360.0 }
+        return h
+    }
+
+    private static func nearestStop(
+        toLat lat: Double,
+        lon: Double,
+        in stops: [LookAroundStop],
+        preferLatest: Bool
+    ) -> LookAroundStop? {
+        guard !stops.isEmpty else { return nil }
+        let scored = stops.map { s in
+            (s, muninHaversineMeters(lat1: lat, lon1: lon, lat2: s.lat, lon2: s.lon))
+        }
+        guard let minDist = scored.map(\.1).min() else { return nil }
+        if preferLatest {
+            let near = scored.filter { $0.1 <= minDist + 12.0 }
+            if let newest = near.max(by: { $0.0.timestampMs < $1.0.timestampMs }) {
+                return newest.0
+            }
+        }
+        return scored.min(by: { $0.1 < $1.1 })?.0
+    }
+
+    private static func signedAngleDelta(from a: Double, to b: Double) -> Double {
+        var d = (b - a).truncatingRemainder(dividingBy: 360.0)
+        if d > 180.0 { d -= 360.0 }
+        if d < -180.0 { d += 360.0 }
+        return d
+    }
+
+    private static func offsetCoordinate(
+        lat: Double,
+        lon: Double,
+        bearingDeg: Double,
+        distanceMeters: Double
+    ) -> (Double, Double) {
+        let r = 6_371_000.0
+        let d = distanceMeters / r
+        let brg = bearingDeg * .pi / 180.0
+        let lat1 = lat * .pi / 180.0
+        let lon1 = lon * .pi / 180.0
+        let lat2 = asin(sin(lat1) * cos(d) + cos(lat1) * sin(d) * cos(brg))
+        let lon2 = lon1 + atan2(sin(brg) * sin(d) * cos(lat1), cos(d) - sin(lat1) * sin(lat2))
+        return (lat2 * 180.0 / .pi, lon2 * 180.0 / .pi)
+    }
+}

@@ -12,6 +12,14 @@ build:
 run: build
     if [ -n "${WEATHERKIT_PROFILE:-}" ]; then open ".build/Menu Calendar Weather.app"; else open ".build/Menu Calendar.app"; fi
 
+# Build and sign the native SwiftUI + Metal Look Around viewer app.
+build-look-around:
+    ./scripts/build-look-around.sh
+
+# Build and launch the native SwiftUI + Metal Look Around viewer app.
+look-around: build-look-around
+    open ".build/Look Around.app"
+
 # Render the globe and its weather overlays to PNGs, no entitlement needed.
 preview output="":
     ./tools/render-globe.sh {{output}}
