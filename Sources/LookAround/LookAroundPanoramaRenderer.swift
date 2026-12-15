@@ -363,7 +363,7 @@ final class LookAroundPanoramaRenderer: NSObject, MTKViewDelegate {
         let walkVec: SIMD4<Float>
         let walkMeta: SIMD4<Float>
         if let hover = walkHoverTarget, !splitCompare {
-            let r = Float(min(max(0.85 + hover.distanceMeters * 0.032, 0.90), 2.85))
+            let r = Float(min(max(0.58 + hover.hitDistanceMeters * 0.028, 0.65), 2.85))
             walkVec = SIMD4<Float>(hover.enuOffset.x, hover.enuOffset.y, hover.enuOffset.z, 1.0)
             walkMeta = SIMD4<Float>(r, hover.stop != nil ? 1.0 : 0.0, 0, 0)
         } else {
@@ -654,14 +654,14 @@ final class LookAroundPanoramaRenderer: NSObject, MTKViewDelegate {
         }
 
         // Apple Maps-style 3D perspective road-plane hover disc (MuninOverlayRenderLayer).
-        if (u.walkTarget.w > 0.01 && rayEnu.z < -0.012) {
-            float t = clamp(u.walkTarget.z / rayEnu.z, 0.5, 220.0);
+        if (u.walkTarget.w > 0.01 && rayEnu.z < -0.008) {
+            float t = clamp(u.walkTarget.z / rayEnu.z, 0.5, 260.0);
             float2 hitXY = rayEnu.xy * t;
             float d = length(hitXY - u.walkTarget.xy);
             float r = max(u.walkMeta.x, 0.5);
             // Compute screen-space derivative before distance branch and clamp to prevent horizon quad spikes.
             float aa = clamp(fwidth(d) * 1.25, r * 0.035, r * 0.22);
-            if (t > 1.2 && t < 165.0 && d < r * 2.2) {
+            if (t > 1.2 && t < 220.0 && d < r * 2.2) {
                 float fill = (1.0 - smoothstep(r - aa, r + aa, d)) * 0.24;
                 float ringWidth = max(r * 0.11, aa * 1.35);
                 float ring = (1.0 - smoothstep(ringWidth * 0.5, ringWidth + aa, abs(d - r))) * 0.88;

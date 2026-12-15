@@ -217,9 +217,12 @@ struct WalkHoverTarget: Equatable {
     /// Target WGS-84 coordinate on the road.
     let lat: Double
     let lon: Double
-    /// 3D ENU offset `(east, north, groundZ)` in meters relative to the current panorama camera.
+    /// 3D ENU point `(east, north, up)` lying directly on the cursor ray (`ray * t`) so the
+    /// rendered perspective road disc stays pixel-locked underneath the mouse pointer.
     let enuOffset: SIMD3<Float>
-    /// Horizontal distance from the current camera in meters.
+    /// Horizontal distance to the cursor's road hit point (meters), used to size the 3D disc.
+    let hitDistanceMeters: Double
+    /// Actual walking distance to the destination capture stop (meters).
     let distanceMeters: Double
     /// Compass bearing from current stop toward target in degrees.
     let bearingDeg: Double

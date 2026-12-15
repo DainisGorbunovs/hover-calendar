@@ -488,23 +488,26 @@ final class LookAroundStore: ObservableObject {
     /// rig slope / MCP4 `la_data`) and snaps to the nearest walkable Look Around capture stop.
     func resolveWalkTarget(forRayEnu ray: SIMD3<Double>) -> WalkHoverTarget? {
         guard let cur = activeStop else { return nil }
-        // Only project onto road/sidewalk below horizon (avoid sky/upper building walls).
-        guard ray.z < -0.022 && ray.z > -0.92 else { return nil }
+        // Project onto road/sidewalk below horizon (avoid sky/upper building walls).
+        guard ray.z < -0.014 && ray.z > -0.94 else { return nil }
 
         // Apple Maps survey vehicle mast height (~2.65 m above asphalt), lightly corrected
-        // for local road pitch along the viewing bearing.
+        // for local road pitch along the viewing bearing for accurate geographic hit distance.
         let bearing = Self.headingFromEnu(east: ray.x, north: ray.y)
         let pitchAlong = cur.pitchDeg * cos((bearing - cur.headingDeg) * .pi / 180.0)
-        let effectiveSlope = tan(max(min(pitchAlong, 8.0), -8.0) * .pi / 180.0)
+        let effectiveSlope = tan(max(min(pitchAlong, 6.0), -6.0) * .pi / 180.0)
         let camHeight = 2.65
-        let denom = (-ray.z) + hypot(ray.x, ray.y) * effectiveSlope
-        guard denom > 0.018 else { return nil }
+        let denom = max((-ray.z) + hypot(ray.x, ray.y) * effectiveSlope, (-ray.z) * 0.5)
+        guard denom > 0.012 else { return nil }
 
-        let t = min(max(camHeight / denom, 3.0), 110.0)
+        let t = min(max(camHeight / denom, 2.6), 140.0)
         let hitE = ray.x * t
         let hitN = ray.y * t
+        // Keep the 3D disc anchor strictly on the cursor ray (`ray * t`) so the circle stays
+        // pixel-locked directly under the mouse pointer even on sloped roads or distant clicks.
+        let hitU = ray.z * t
         let hitDist = hypot(hitE, hitN)
-        guard hitDist >= 3.0 && hitDist <= 115.0 else { return nil }
+        guard hitDist >= 2.2 && hitDist <= 145.0 else { return nil }
 
         let metersPerDegLat = 111_320.0
         let metersPerDegLon = max(111_320.0 * cos(cur.lat * .pi / 180.0), 1000.0)
@@ -537,20 +540,19 @@ final class LookAroundStore: ObservableObject {
             let sN = (snapped.lat - cur.lat) * metersPerDegLat
             let sDist = hypot(sE, sN)
             let sBrg = Self.headingFromEnu(east: sE, north: sN)
-            // Keep the road disc gliding smoothly under the cursor on the asphalt while targeting
-            // the snapped stop (or right on the road centerline).
             return WalkHoverTarget(
                 stop: snapped,
                 lat: snapped.lat,
                 lon: snapped.lon,
-                enuOffset: SIMD3<Float>(Float(hitE), Float(hitN), Float(-camHeight)),
+                enuOffset: SIMD3<Float>(Float(hitE), Float(hitN), Float(hitU)),
+                hitDistanceMeters: hitDist,
                 distanceMeters: sDist,
                 bearingDeg: sBrg
             )
         }
 
         // If hovering beyond the edge of the loaded z17 tile along a road, allow clicking to
-        // auto-load the neighboring Look Around tile seamlessly!
+        // auto-load the neighboring Look Around tile seamlessly.
         let tile = muninLatlonToTile(lat: hitLat, lon: hitLon, zoom: 17)
         let key = "\(tile.z)/\(tile.x)/\(tile.y)"
         if !enrichedTileKeys.contains(key) {
@@ -558,7 +560,8 @@ final class LookAroundStore: ObservableObject {
                 stop: nil,
                 lat: hitLat,
                 lon: hitLon,
-                enuOffset: SIMD3<Float>(Float(hitE), Float(hitN), Float(-camHeight)),
+                enuOffset: SIMD3<Float>(Float(hitE), Float(hitN), Float(hitU)),
+                hitDistanceMeters: hitDist,
                 distanceMeters: hitDist,
                 bearingDeg: bearing
             )
@@ -858,6 +861,7 @@ final class LookAroundStore: ObservableObject {
             lat: sutton2026.lat,
             lon: sutton2026.lon,
             enuOffset: SIMD3<Float>(16.0, -3.5, -2.65),
+            hitDistanceMeters: 16.4,
             distanceMeters: 16.4,
             bearingDeg: 102.0
         )

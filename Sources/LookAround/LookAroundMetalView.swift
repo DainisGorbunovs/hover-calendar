@@ -147,13 +147,20 @@ final class InteractiveLookAroundMTKView: MTKView {
 
     // MARK: - Live Road-Surface Hover Raycasting (Zero SwiftUI Rebuild Overhead)
 
+    private func normalizedCursorPoint(from event: NSEvent) -> CGPoint? {
+        let pt = convert(event.locationInWindow, from: nil)
+        guard bounds.contains(pt), bounds.width > 0, bounds.height > 0 else { return nil }
+        let x = pt.x - bounds.minX
+        let y = isFlipped ? (bounds.maxY - pt.y) : (pt.y - bounds.minY)
+        return CGPoint(x: x, y: y)
+    }
+
     override func mouseMoved(with event: NSEvent) {
         guard !isPointerDown, let store, !store.splitCompareEnabled else {
             clearHoverTarget()
             return
         }
-        let pt = convert(event.locationInWindow, from: nil)
-        guard bounds.contains(pt) else {
+        guard let pt = normalizedCursorPoint(from: event) else {
             clearHoverTarget()
             return
         }
@@ -248,13 +255,13 @@ final class InteractiveLookAroundMTKView: MTKView {
         }
         guard let store else { return }
 
-        let pt = convert(event.locationInWindow, from: nil)
-
         // Single click (no meaningful drag) -> Walk straight to the clicked road/path point!
         if totalDragDistance < 4.5 && !store.splitCompareEnabled {
-            let ray = renderer.rayEnuForPoint(point: pt, viewSize: bounds.size)
-            if let target = store.resolveWalkTarget(forRayEnu: ray) {
-                store.walk(to: target)
+            if let pt = normalizedCursorPoint(from: event) {
+                let ray = renderer.rayEnuForPoint(point: pt, viewSize: bounds.size)
+                if let target = store.resolveWalkTarget(forRayEnu: ray) {
+                    store.walk(to: target)
+                }
             }
             return
         }
