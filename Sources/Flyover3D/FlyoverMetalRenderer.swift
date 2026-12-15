@@ -315,9 +315,9 @@ vertex OrbOut orb_vertex(
     OrbOut o;
     float4 clip = u.viewProj * float4(orb.posAndSize.xyz, 1.0);
     o.position = clip;
-    float dist = max(length(orb.posAndSize.xyz - u.cameraPosAndFog.xyz), 10.0);
-    o.pointSize = clamp(orb.posAndSize.w * (320.0 / dist), 5.0, 18.0);
-    o.color = orb.color;
+    float dist = max(length(orb.posAndSize.xyz - u.cameraPosAndFog.xyz), 15.0);
+    o.pointSize = clamp(orb.posAndSize.w * (620.0 / dist), 11.0, 30.0);
+    o.color = float4(orb.color.rgb, orb.color.a * u.viewportSize.z);
     return o;
 }
 
@@ -326,10 +326,13 @@ fragment float4 orb_fragment(OrbOut in [[stage_in]], float2 pcoord [[point_coord
     float r2 = dot(d, d);
     if (r2 > 1.0) discard_fragment();
     float r = sqrt(r2);
-    float ring = smoothstep(0.62, 0.78, r);
-    float core = 1.0 - smoothstep(0.0, 0.70, r);
-    float3 col = mix(in.color.rgb, float3(1.0), core * 0.45 + ring * 0.8);
-    float alpha = (1.0 - smoothstep(0.78, 1.0, r)) * in.color.a;
+    // Crisp dark rim -> bright white ring -> vivid color core for high contrast on both bright roofs & dark asphalt
+    float core = 1.0 - smoothstep(0.0, 0.56, r);
+    float whiteRing = smoothstep(0.50, 0.64, r) * (1.0 - smoothstep(0.72, 0.84, r));
+    float darkRim = smoothstep(0.78, 0.92, r);
+    float3 col = mix(in.color.rgb, float3(1.0), core * 0.35 + whiteRing * 0.92);
+    col = mix(col, float3(0.04, 0.08, 0.14), darkRim * 0.85);
+    float alpha = (1.0 - smoothstep(0.86, 1.0, r)) * in.color.a;
     return float4(col, alpha);
 }
 
@@ -1081,8 +1084,17 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
         // 4. 3D Look Around street capture orbs draped along the roads (when in aerial mode)
         if showStreetNodes, freeCameraPose == nil, let orbBuf = streetOrbBuffer, streetOrbCount > 0 {
             encoder.setRenderPipelineState(orbPipeline)
-            encoder.setDepthStencilState(wireDepthState)
             encoder.setVertexBuffer(orbBuf, offset: 0, index: 0)
+
+            // Pass 4a: subtle x-ray glimpse through tall buildings so street trails remain readable in canyons
+            u.viewportSize.z = 0.24
+            encoder.setDepthStencilState(skyDepthState)
+            encoder.setVertexBytes(&u, length: MemoryLayout<SceneUniforms>.stride, index: 1)
+            encoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: streetOrbCount)
+
+            // Pass 4b: crisp full-brightness depth-tested orbs directly on visible road surfaces
+            u.viewportSize.z = 1.0
+            encoder.setDepthStencilState(wireDepthState)
             encoder.setVertexBytes(&u, length: MemoryLayout<SceneUniforms>.stride, index: 1)
             encoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: streetOrbCount)
         }
@@ -1420,8 +1432,48 @@ final class FlyoverMTKView: MTKView {
     private var lastDrag: NSPoint?
     private var dragDownPoint: NSPoint?
     private var didDrag: Bool = false
+    private var keyMonitor: Any?
 
     override var acceptsFirstResponder: Bool { true }
+
+    deinit {
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+        }
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil, let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+            self.keyMonitor = nil
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard let win = window else { return }
+        DispatchQueue.main.async { [weak self, weak win] in
+            guard let self, let win else { return }
+            win.makeFirstResponder(self)
+        }
+        if keyMonitor == nil {
+            keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self, let myWindow = self.window, event.window === myWindow else {
+                    return event
+                }
+                // Let text fields / Cmd / Ctrl / Option shortcuts pass through untouched
+                if myWindow.firstResponder is NSTextView {
+                    return event
+                }
+                let mods = event.modifierFlags.intersection([.command, .control, .option])
+                if !mods.isEmpty {
+                    return event
+                }
+                return self.handleShortcutKey(event) ? nil : event
+            }
+        }
+    }
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
@@ -1543,19 +1595,29 @@ final class FlyoverMTKView: MTKView {
     }
 
     override func keyDown(with event: NSEvent) {
-        guard let renderer = flyoverRenderer, let store else {
+        if !handleShortcutKey(event) {
             super.keyDown(with: event)
-            return
         }
+    }
+
+    @discardableResult
+    private func handleShortcutKey(_ event: NSEvent) -> Bool {
+        guard let renderer = flyoverRenderer, let store else { return false }
         if event.keyCode == 53 { // Escape exits street view / localization overlay
             if store.activeStreetPano != nil {
                 store.exitStreetView()
-                return
+                return true
             }
             if store.freeCameraPose != nil {
                 store.clearLocalizationOverlay()
-                return
+                return true
             }
+            if store.isPicking3DLandmark {
+                store.isPicking3DLandmark = false
+                store.pendingManualPairIndex = nil
+                return true
+            }
+            return false
         }
         let ch = event.charactersIgnoringModifiers?.lowercased() ?? ""
         let yaw = renderer.targetYawDeg * .pi / 180.0
@@ -1586,29 +1648,29 @@ final class FlyoverMTKView: MTKView {
                 distance: store.cameraDistance,
                 target: store.cameraTargetEnu
             )
-            return
+            return true
         case " ":
             store.autoOrbit.toggle()
-            return
-        case "1": store.renderMode = .photogrammetry; return
-        case "2": store.renderMode = .xrayOctree; return
-        case "3": store.renderMode = .wireframe; return
-        case "4": store.renderMode = .elevation; return
+            return true
+        case "1": store.renderMode = .photogrammetry; return true
+        case "2": store.renderMode = .xrayOctree; return true
+        case "3": store.renderMode = .wireframe; return true
+        case "4": store.renderMode = .elevation; return true
         case "h":
             let nextRaw = (store.heightFilter.rawValue + 1) % FlyoverHeightFilter.allCases.count
             store.heightFilter = FlyoverHeightFilter(rawValue: nextRaw) ?? .all
-            return
+            return true
         case "l":
-            store.showStreetNodes.toggle()
-            return
+            store.toggleStreetNodesWithNotice()
+            return true
         case "m":
             store.showMapSidebar.toggle()
-            return
+            return true
         default:
-            super.keyDown(with: event)
-            return
+            return false
         }
         syncBackToStore()
+        return true
     }
 
     private func syncBackToStore() {

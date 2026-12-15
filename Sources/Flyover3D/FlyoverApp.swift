@@ -115,10 +115,29 @@ struct Flyover3DApp {
             // === TEST 1: Real Look Around <-> Flyover 3D Sim-to-Real Alignment (Vauxhall) ===
             let vauxhall = FlyoverPreset.curated[0]
             store.loadBlockingForPreview(preset: vauxhall)
+            store.loadBlockingStreetNodes()
             renderer.uploadTilesIfNeeded(store.loadedTiles, revision: store.sceneRevision)
+            renderer.uploadStreetNodesIfNeeded(store.streetNodes, revision: store.streetNodesRevision)
             let vSpan = store.elevationSpanMeters
             renderer.minUpMeters = vSpan.0
             renderer.maxUpMeters = vSpan.1
+            renderer.snapCamera(
+                yawDeg: vauxhall.initialYawDeg,
+                pitchDeg: vauxhall.initialPitchDeg,
+                distance: vauxhall.initialDistance,
+                target: SIMD3<Float>(0, 0, vauxhall.initialTargetHeight)
+            )
+            renderer.showStreetNodes = true
+            do {
+                try renderer.renderPreviewPNG(
+                    width: 1440, height: 900,
+                    to: outURL.appendingPathComponent("vauxhall-street-orbs.png"),
+                    includeOverlays: true
+                )
+                print("[Street Orbs Vauxhall] rendered \(store.streetNodes.count) road-draped orbs -> vauxhall-street-orbs.png")
+            } catch {
+                fputs("street orbs render error: \(error)\n", stderr)
+            }
 
             if let pano = store.loadBlockingStreetPano(nearLat: vauxhall.lat, lon: vauxhall.lon, renderer: renderer) {
                 let streetPose = FreeCameraPose.fromYawPitchRoll(

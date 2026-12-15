@@ -375,6 +375,7 @@ final class FlyoverStore: ObservableObject {
                 self.isLoading = false
                 let totalH = self.skyscraperTileCount
                 self.statusText = "\(self.loadedTiles.count) tiles · \(self.totalTriangles.formatted()) tris · \(totalH) h>0"
+                self.reprojectStreetNodeHeights()
             } catch {
                 guard let self, !Task.isCancelled, self.loadGeneration == gen else { return }
                 self.isLoading = false
@@ -387,6 +388,193 @@ final class FlyoverStore: ObservableObject {
     // Unified Look Around Street Orbs + Swoop-to-Street Overlay
     // -----------------------------------------------------------------------
 
+    func toggleStreetNodesWithNotice() {
+        if activeStreetPano != nil {
+            exitStreetView()
+            showStreetNodes = true
+            showTransientNotice("Returned to Flyover 3D · Street Orbs ON (\(streetNodes.count))")
+            return
+        }
+        showStreetNodes.toggle()
+        if showStreetNodes {
+            if streetNodes.isEmpty {
+                showTransientNotice("Street Orbs ON (no Look Around coverage here)")
+            } else {
+                showTransientNotice("Look Around Street Orbs: ON (\(streetNodes.count))")
+            }
+        } else {
+            showTransientNotice("Look Around Street Orbs: OFF")
+        }
+    }
+
+    private func showTransientNotice(_ message: String) {
+        exportNotice = message
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1.6))
+            if self?.exportNotice == message {
+                self?.exportNotice = nil
+            }
+        }
+    }
+
+    /// Build a fast 2D road-surface elevation grid (`8 m` cells) from upward-facing `h == 0`
+    /// Flyover vertices (`normal.z > 0.72`) so street orbs sit cleanly on top of the road pavement
+    /// instead of getting buried underneath hills, viaducts, or riverbanks.
+    private func buildRoadElevationGrid() -> (grid: [Int64: Float], fallbackZ: Float) {
+        var grid: [Int64: Float] = [:]
+        grid.reserveCapacity(4096)
+        var allRoadZs: [Float] = []
+
+        for tile in loadedTiles where tile.key.h == 0 {
+            for sub in tile.submeshes {
+                let n = Int(sub.vertexCount)
+                guard n > 0,
+                      sub.positionsEnuBytes.count >= n * 12,
+                      sub.normalsEnuBytes.count >= n * 12 else { continue }
+                sub.positionsEnuBytes.withUnsafeBytes { pRaw in
+                    sub.normalsEnuBytes.withUnsafeBytes { nRaw in
+                        guard let pBase = pRaw.baseAddress?.assumingMemoryBound(to: Float.self),
+                              let nBase = nRaw.baseAddress?.assumingMemoryBound(to: Float.self) else { return }
+                        for i in 0..<n {
+                            let nz = nBase[i * 3 + 2]
+                            if abs(nz) < 0.72 { continue } // ignore vertical walls & tile boundary skirts
+                            let x = pBase[i * 3 + 0]
+                            let y = pBase[i * 3 + 1]
+                            let z = pBase[i * 3 + 2]
+                            let gx = Int64(floor(x / 8.0))
+                            let gy = Int64(floor(y / 8.0))
+                            let key = (gx << 32) ^ (gy & 0xFFFF_FFFF)
+                            if let cur = grid[key] {
+                                if z < cur { grid[key] = z }
+                            } else {
+                                grid[key] = z
+                            }
+                            if i % 8 == 0 {
+                                allRoadZs.append(z)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        allRoadZs.sort()
+        let fallbackZ: Float
+        if !allRoadZs.isEmpty {
+            fallbackZ = allRoadZs[min(allRoadZs.count - 1, allRoadZs.count / 5)]
+        } else {
+            fallbackZ = elevationSpanMeters.0 + 12.0
+        }
+        return (grid, fallbackZ)
+    }
+
+    private static func sampleRoadZ(
+        east: Float,
+        north: Float,
+        grid: [Int64: Float],
+        fallbackZ: Float
+    ) -> Float {
+        let gx = Int64(floor(east / 8.0))
+        let gy = Int64(floor(north / 8.0))
+        let exactKey = (gx << 32) ^ (gy & 0xFFFF_FFFF)
+        if let z = grid[exactKey] {
+            return z
+        }
+        var best: Float?
+        for dx in -2...2 {
+            for dy in -2...2 {
+                let k = ((gx + Int64(dx)) << 32) ^ ((gy + Int64(dy)) & 0xFFFF_FFFF)
+                if let z = grid[k] {
+                    if let b = best {
+                        if z < b { best = z }
+                    } else {
+                        best = z
+                    }
+                }
+            }
+        }
+        return best ?? fallbackZ
+    }
+
+    func reprojectStreetNodeHeights() {
+        guard !streetNodes.isEmpty, !loadedTiles.isEmpty else { return }
+        let (grid, fallbackZ) = buildRoadElevationGrid()
+        streetNodes = streetNodes.map { node in
+            let roadZ = Self.sampleRoadZ(
+                east: node.positionEnu.x,
+                north: node.positionEnu.y,
+                grid: grid,
+                fallbackZ: fallbackZ
+            )
+            return StreetCaptureNode(
+                id: node.id,
+                stop: node.stop,
+                positionEnu: SIMD3<Float>(node.positionEnu.x, node.positionEnu.y, roadZ + 5.0),
+                colorRgb: node.colorRgb
+            )
+        }
+        streetNodesRevision &+= 1
+    }
+
+    nonisolated private static func fetchStreetNodesSync(
+        muninClient: FfiLiveMuninClient,
+        lat: Double,
+        lon: Double,
+        alt: Double,
+        minUp: Float
+    ) -> [StreetCaptureNode] {
+        let center = muninLatlonToTile(lat: lat, lon: lon, zoom: 17)
+        var coords: [FfiMuninTileCoord] = []
+        for dx in -1...1 {
+            for dy in -1...1 {
+                let tx = Int64(center.x) + Int64(dx)
+                let ty = Int64(center.y) + Int64(dy)
+                if tx >= 0 && ty >= 0 {
+                    coords.append(FfiMuninTileCoord(z: 17, x: UInt32(tx), y: UInt32(ty)))
+                }
+            }
+        }
+        let tiles = muninClient.loadTilesBatch(coords: coords)
+        var allStops = tiles.flatMap(\.stops)
+        allStops.sort { $0.timestampMs > $1.timestampMs }
+
+        var occupied = Set<Int64>()
+        var out: [StreetCaptureNode] = []
+        for stop in allStops {
+            let enu = flyoverLlaToEnu(
+                anchorLat: lat, anchorLon: lon, anchorAltM: alt,
+                lat: stop.lat, lon: stop.lon, altM: alt + Double(minUp) + 6.0
+            )
+            if abs(enu.east) > 450 || abs(enu.north) > 450 { continue }
+            let gx = Int64(floor(enu.east / 18.0))
+            let gy = Int64(floor(enu.north / 18.0))
+            let cellKey = (gx << 32) ^ (gy & 0xFFFF_FFFF)
+            if !occupied.insert(cellKey).inserted { continue }
+
+            let color = Self.colorForCaptureIso(stop.capturedIso)
+            out.append(StreetCaptureNode(
+                id: stop.imdataId,
+                stop: stop,
+                positionEnu: SIMD3<Float>(enu.east, enu.north, enu.up),
+                colorRgb: color
+            ))
+            if out.count >= 450 { break }
+        }
+        return out
+    }
+
+    func loadBlockingStreetNodes() {
+        guard let muninClient else { return }
+        streetNodes = Self.fetchStreetNodesSync(
+            muninClient: muninClient,
+            lat: anchorLat,
+            lon: anchorLon,
+            alt: anchorAltWgs84,
+            minUp: elevationSpanMeters.0
+        )
+        reprojectStreetNodeHeights()
+    }
+
     private func loadStreetNodesForCurrentAnchor(gen: UInt64) {
         guard let muninClient else { return }
         let lat = anchorLat
@@ -396,50 +584,14 @@ final class FlyoverStore: ObservableObject {
 
         Task { [weak self] in
             let nodes: [StreetCaptureNode] = await Task.detached(priority: .utility) {
-                let center = muninLatlonToTile(lat: lat, lon: lon, zoom: 17)
-                var coords: [FfiMuninTileCoord] = []
-                for dx in -1...1 {
-                    for dy in -1...1 {
-                        let tx = Int64(center.x) + Int64(dx)
-                        let ty = Int64(center.y) + Int64(dy)
-                        if tx >= 0 && ty >= 0 {
-                            coords.append(FfiMuninTileCoord(z: 17, x: UInt32(tx), y: UInt32(ty)))
-                        }
-                    }
-                }
-                let tiles = muninClient.loadTilesBatch(coords: coords)
-                // Spatially thin to ~18 m spacing (preferring newest capture year at each spot)
-                var allStops = tiles.flatMap(\.stops)
-                allStops.sort { $0.timestampMs > $1.timestampMs }
-
-                var occupied = Set<Int64>()
-                var out: [StreetCaptureNode] = []
-                for stop in allStops {
-                    let enu = flyoverLlaToEnu(
-                        anchorLat: lat, anchorLon: lon, anchorAltM: alt,
-                        lat: stop.lat, lon: stop.lon, altM: alt + Double(minUp) + 6.0
-                    )
-                    if abs(enu.east) > 450 || abs(enu.north) > 450 { continue }
-                    let gx = Int64(floor(enu.east / 18.0))
-                    let gy = Int64(floor(enu.north / 18.0))
-                    let cellKey = (gx << 32) ^ (gy & 0xFFFF_FFFF)
-                    if !occupied.insert(cellKey).inserted { continue }
-
-                    let color = Self.colorForCaptureIso(stop.capturedIso)
-                    out.append(StreetCaptureNode(
-                        id: stop.imdataId,
-                        stop: stop,
-                        positionEnu: SIMD3<Float>(enu.east, enu.north, enu.up),
-                        colorRgb: color
-                    ))
-                    if out.count >= 450 { break }
-                }
-                return out
+                Self.fetchStreetNodesSync(
+                    muninClient: muninClient, lat: lat, lon: lon, alt: alt, minUp: minUp
+                )
             }.value
 
             guard let self, self.loadGeneration == gen else { return }
             self.streetNodes = nodes
-            self.streetNodesRevision &+= 1
+            self.reprojectStreetNodeHeights()
         }
     }
 

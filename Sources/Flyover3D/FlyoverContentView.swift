@@ -130,12 +130,22 @@ struct FlyoverContentView: View {
                         .background(Color.orange, in: Capsule())
                 }
                 if !store.streetNodes.isEmpty {
-                    Text("\(store.streetNodes.count) street orbs")
-                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.cyan)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1.5)
-                        .background(Color.cyan.opacity(0.18), in: Capsule())
+                    Button {
+                        store.toggleStreetNodesWithNotice()
+                    } label: {
+                        Text(store.showStreetNodes
+                             ? "\(store.streetNodes.count) street orbs"
+                             : "Orbs hidden (L)")
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(store.showStreetNodes ? .cyan : .white.opacity(0.45))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(
+                                store.showStreetNodes ? Color.cyan.opacity(0.18) : Color.white.opacity(0.08),
+                                in: Capsule()
+                            )
+                    }
+                    .buttonStyle(.plain)
                 }
             }
         }
@@ -216,11 +226,7 @@ struct FlyoverContentView: View {
                         active: store.showStreetNodes || store.activeStreetPano != nil,
                         help: "Toggle Look Around 3D street orbs (L) — click any glowing orb on a road to enter Street View"
                     ) {
-                        if store.activeStreetPano != nil {
-                            store.exitStreetView()
-                        } else {
-                            store.showStreetNodes.toggle()
-                        }
+                        store.toggleStreetNodesWithNotice()
                     }
                     iconButton(
                         systemName: store.autoOrbit ? "pause.circle.fill" : "arrow.triangle.2.circlepath.circle",
