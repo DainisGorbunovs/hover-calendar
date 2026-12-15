@@ -27,3 +27,7 @@ boundaries:
 # Inspect Apple Weather's cached overlay colour scales in Rust.
 colour-scales:
     cargo run --release -p hover-tools -- colour-scales --list
+
+# Fetch Apple Maps Look Around ("Munin") street-view cubemaps for a slippy tile.
+munin tile="17/65418/43712" limit="4":
+    cargo run --release -p hover-tools -- munin --tile {{tile}} --limit {{limit}}

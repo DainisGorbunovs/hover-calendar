@@ -642,6 +642,7 @@ dependencies = [
  "aes",
  "anyhow",
  "base64 0.22.1",
+ "chrono",
  "clap",
  "dirs",
  "flate2",

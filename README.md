@@ -37,7 +37,7 @@ Temperature freshness uses the HTTP response date because Weather refreshes tile
 
 **WeatherKit builds.** Set `WEATHERKIT_PROFILE` to a macOS provisioning profile for an explicit App ID with WeatherKit enabled, and `CODE_SIGN_IDENTITY` to its signing identity. Run `just run` to build and launch `.build/Menu Calendar Weather.app`. [Apple WeatherKit setup](https://developer.apple.com/help/account/services/weatherkit/)
 
-Temperature, precipitation forecast and radar colours come from Weather’s cached scale metadata. The wind colours use the thirteen WeatherMaps Beaufort stops across 0–70 m/s. Run `just colour-scales` to inspect Weather’s cached scale metadata, `just boundaries` to regenerate the bundled Natural Earth 1:50m linework, and `just satellite` to rebuild the bundled satellite imagery texture via the native Rust `hover-tools` CLI.
+Temperature, precipitation forecast and radar colours come from Weather’s cached scale metadata. The wind colours use the thirteen WeatherMaps Beaufort stops across 0–70 m/s. Run `just colour-scales` to inspect Weather’s cached scale metadata, `just boundaries` to regenerate the bundled Natural Earth 1:50m linework, and `just satellite` to rebuild the bundled satellite imagery texture via the native Rust `hover-tools` CLI. The same CLI also fetches Apple Maps Look Around street-view cubemaps for offline use (`just munin`, or `hover-tools munin --lat … --lon …`); see [docs/munin-look-around.md](docs/munin-look-around.md).
 
 `just preview` runs the standalone Metal globe rendering checks and writes images under `.build/globe-previews`. The previews exercise the same Metal renderer used by the popup.
 
@@ -45,7 +45,7 @@ Temperature, precipitation forecast and radar colours come from Weather’s cach
 
 Over the calendar, swipe horizontally with two fingers to pull the next or previous month into view. The page snaps into place when you commit the swipe.
 
-Over the globe, drag or use two fingers to orbit the Earth, then release to let it coast. Pinch over the globe to zoom into the spot beneath the pointer. The popup temporarily takes app focus while the pointer is over the calendar or globe and returns it when you move away. A double-click zooms into that spot too. Globe zoom goes up to 1024× for daylight (streaming live Apple Maps satellite tiles past 5× while fading out the static cloud shell) and 20× with a weather layer selected. Hover over the city control to open the picker, then pause on a name for a closer look, or click it to focus immediately. Choose **Reset Globe** in the options menu to return to the opening view. Pinch together to pull back for the full Earth.
+Over the globe, drag or use two fingers to orbit the Earth, then release to let it coast. Pinch over the globe to zoom into the spot beneath the pointer. The popup temporarily takes app focus while the pointer is over the calendar or globe and returns it when you move away. A double-click zooms into that spot too. Globe zoom goes up to 1024× across daylight and weather layers (streaming and caching live Apple Maps satellite tiles past 5× while fading out the static cloud shell). Hover over the city control to open the picker, then pause on a name for a closer look, or click it to focus immediately. Choose **Reset Globe** in the options menu to return to the opening view. Pinch together to pull back for the full Earth.
 
 Supported Force Touch trackpads give a small tap when a month or city selection commits and when zoom snaps to its limits.
 

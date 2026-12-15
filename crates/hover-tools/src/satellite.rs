@@ -17,8 +17,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::form_urlencoded;
 
-const SECRET_A: &str = "4cjLaD4jGRwlQ9U";
-const SECRET_B: &str = "72xIzEBe0vHBmf9";
+pub(crate) const SECRET_A: &str = "4cjLaD4jGRwlQ9U";
+pub(crate) const SECRET_B: &str = "72xIzEBe0vHBmf9";
 const TILE_SET_VERSION: &str = "10491";
 const HOST: &str = "gspe11-ssl.ls.apple.com";
 const TILE: usize = 256;
@@ -31,7 +31,7 @@ fn max_mercator_lat() -> f64 {
 // GeoServices Mode A accessKey: AES-256-CBC (IV=0, PKCS#7) using vetted `aes` + `sha2`
 // ---------------------------------------------------------------------------
 
-fn nonce16() -> String {
+pub(crate) fn nonce16() -> String {
     const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     let mut rng = rand::thread_rng();
     (0..16)
@@ -39,7 +39,7 @@ fn nonce16() -> String {
         .collect()
 }
 
-fn aes256_cbc_encrypt_zero_iv_pkcs7(key: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
+pub(crate) fn aes256_cbc_encrypt_zero_iv_pkcs7(key: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
     let cipher = Aes256::new(GenericArray::from_slice(key));
     let pad_len = 16 - (plaintext.len() % 16);
     let mut buf = Vec::with_capacity(plaintext.len() + pad_len);
@@ -58,7 +58,7 @@ fn aes256_cbc_encrypt_zero_iv_pkcs7(key: &[u8; 32], plaintext: &[u8]) -> Vec<u8>
     buf
 }
 
-fn access_key(path_and_query: &str, ttl_secs: u64) -> String {
+pub(crate) fn access_key(path_and_query: &str, ttl_secs: u64) -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -117,7 +117,7 @@ async fn fetch_tile(client: &reqwest::Client, z: u32, x: u32, y: u32) -> Option<
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "macos")]
-mod macos_jpeg {
+pub(crate) mod macos_jpeg {
     use super::*;
 
     type CFTypeRef = *const c_void;

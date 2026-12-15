@@ -2,6 +2,7 @@
 
 mod boundaries;
 mod colour_scales;
+mod munin;
 mod satellite;
 
 use anyhow::Result;
@@ -44,6 +45,42 @@ enum Command {
         #[arg(long)]
         list: bool,
     },
+    /// Fetch Apple Maps Look Around ("Munin") street-view cubemaps for offline use.
+    Munin {
+        /// Latitude of the query point (with --lon; picks the nearest capture stops).
+        #[arg(long, allow_hyphen_values = true)]
+        lat: Option<f64>,
+        /// Longitude of the query point (with --lat).
+        #[arg(long, allow_hyphen_values = true)]
+        lon: Option<f64>,
+        /// Explicit slippy tile "z/x/y" (overrides --lat/--lon).
+        #[arg(long)]
+        tile: Option<String>,
+        /// Metadata tile zoom when deriving from --lat/--lon (Look Around coverage is z17-ish).
+        #[arg(long, default_value_t = 17)]
+        zoom: u32,
+        /// Export the N nearest capture stops in the tile (0 = all; default 4).
+        #[arg(long, default_value_t = 4)]
+        limit: usize,
+        /// Export only this imdataId (repeatable); overrides --limit ranking.
+        #[arg(long = "pano")]
+        pano_ids: Vec<u64>,
+        /// Cubemap LOD to fetch (default: the buildTable's minLod — 2 = full-res on 19G82).
+        #[arg(long)]
+        lod: Option<u32>,
+        /// Also fetch each pano's MCP4 3D depth mesh (m/0).
+        #[arg(long)]
+        mesh: bool,
+        /// Output directory (defaults to tools/look-around/<z>_<x>_<y>/<imdataId>/).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// accessKey TTL in seconds (the iOS device used ~3896).
+        #[arg(long, default_value_t = 3900)]
+        ttl: u64,
+        /// Maximum concurrent downloads.
+        #[arg(long, default_value_t = 8)]
+        jobs: usize,
+    },
 }
 
 #[tokio::main]
@@ -58,5 +95,31 @@ async fn main() -> Result<()> {
         } => satellite::run(zoom, jobs, output, cache_dir).await,
         Command::Boundaries { sources } => boundaries::run(sources).await,
         Command::ColourScales { list } => colour_scales::run(list),
+        Command::Munin {
+            lat,
+            lon,
+            tile,
+            zoom,
+            limit,
+            pano_ids,
+            lod,
+            mesh,
+            out,
+            ttl,
+            jobs,
+        } => munin::run(munin::Options {
+            lat,
+            lon,
+            tile,
+            zoom,
+            limit,
+            pano_ids,
+            lod,
+            mesh,
+            out,
+            ttl,
+            jobs,
+        })
+        .await,
     }
 }
