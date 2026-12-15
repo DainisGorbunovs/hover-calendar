@@ -1,8 +1,8 @@
 //! UniFFI 0.32 bindings exposing `hover-core` to the SwiftUI/Metal macOS app.
 
 use hover_core::{
-    globe, holidays, munin, satellite, solar, weather_endpoint, weather_forecast, weather_scale,
-    weather_store, weather_tile,
+    flyover, globe, holidays, munin, satellite, solar, weather_endpoint, weather_forecast,
+    weather_scale, weather_store, weather_tile,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -1217,6 +1217,237 @@ impl FfiLiveMuninClient {
                 lod,
                 &cals,
                 std::path::Path::new(&out_dir),
+            )
+            .map(|p| p.to_string_lossy().into_owned())
+            .map_err(|message| HoverFfiError::Runtime { message })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Apple 3D Maps / Flyover (C3MM v2.1/v2.2 + C3M v3.7 Edgebreaker + HEIC)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiFlyoverRegion {
+    pub region_id: u32,
+    pub version: u32,
+    pub name: String,
+    pub center_lat: f64,
+    pub center_lon: f64,
+    pub radius_m: f64,
+    pub min_zoom: u32,
+    pub max_zoom: u32,
+}
+
+#[derive(Debug, Clone, Copy, uniffi::Record)]
+pub struct FfiFlyoverTileKey {
+    pub region_id: u32,
+    pub version: u32,
+    pub z: u32,
+    pub x: u32,
+    pub y: u32,
+    pub h: u32,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiFlyoverDiscovery {
+    pub region: Option<FfiFlyoverRegion>,
+    pub tiles: Vec<FfiFlyoverTileKey>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiFlyoverAtlas {
+    pub index: u32,
+    pub width: u32,
+    pub height: u32,
+    /// Top-down RGBA8 sRGB bytes (`4 * width * height`).
+    pub rgba_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiFlyoverSubmesh {
+    pub material_index: u32,
+    /// Packed little-endian `f32` triples `[east, north, up]` in meters.
+    pub positions_enu_bytes: Vec<u8>,
+    /// Packed little-endian `f32` triples `[nx, ny, nz]` unit normals.
+    pub normals_enu_bytes: Vec<u8>,
+    /// Packed little-endian `f32` pairs `[u, v_metal]` (top-left origin).
+    pub uvs_metal_bytes: Vec<u8>,
+    /// Packed little-endian `u32` triangle indices.
+    pub indices_bytes: Vec<u8>,
+    pub vertex_count: u32,
+    pub triangle_count: u32,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiFlyoverTileMesh {
+    pub key: FfiFlyoverTileKey,
+    pub origin_lat: f64,
+    pub origin_lon: f64,
+    pub origin_alt_wgs84_m: f64,
+    pub min_up_m: f32,
+    pub max_up_m: f32,
+    pub vertex_count: u32,
+    pub triangle_count: u32,
+    pub submeshes: Vec<FfiFlyoverSubmesh>,
+    pub atlases: Vec<FfiFlyoverAtlas>,
+}
+
+fn u32_slice_to_le_bytes(slice: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(slice.len() * 4);
+    for &v in slice {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+impl From<flyover::FlyoverRegion> for FfiFlyoverRegion {
+    fn from(r: flyover::FlyoverRegion) -> Self {
+        Self {
+            region_id: r.region_id,
+            version: r.version,
+            name: r.name,
+            center_lat: r.center_lat,
+            center_lon: r.center_lon,
+            radius_m: r.radius_m,
+            min_zoom: r.min_zoom,
+            max_zoom: r.max_zoom,
+        }
+    }
+}
+
+impl From<flyover::FlyoverTileKey> for FfiFlyoverTileKey {
+    fn from(k: flyover::FlyoverTileKey) -> Self {
+        Self {
+            region_id: k.region_id,
+            version: k.version,
+            z: k.z,
+            x: k.x,
+            y: k.y,
+            h: k.h,
+        }
+    }
+}
+
+impl From<FfiFlyoverTileKey> for flyover::FlyoverTileKey {
+    fn from(k: FfiFlyoverTileKey) -> Self {
+        Self {
+            region_id: k.region_id,
+            version: k.version,
+            z: k.z,
+            x: k.x,
+            y: k.y,
+            h: k.h,
+        }
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct FfiLiveFlyoverClient {
+    inner: flyover::SyncFlyoverClient,
+}
+
+#[uniffi::export]
+impl FfiLiveFlyoverClient {
+    #[uniffi::constructor]
+    pub fn new() -> Result<Self, HoverFfiError> {
+        let inner = flyover::SyncFlyoverClient::new(None)
+            .map_err(|message| HoverFfiError::Init { message })?;
+        Ok(Self { inner })
+    }
+
+    pub fn list_regions(&self) -> Result<Vec<FfiFlyoverRegion>, HoverFfiError> {
+        self.inner
+            .list_regions()
+            .map(|list| list.into_iter().map(Into::into).collect())
+            .map_err(|message| HoverFfiError::Runtime { message })
+    }
+
+    pub fn discover_tiles_around(
+        &self,
+        lat: f64,
+        lon: f64,
+        target_z: u32,
+        radius_tiles: u32,
+    ) -> Result<FfiFlyoverDiscovery, HoverFfiError> {
+        self.inner
+            .discover_tiles_around(lat, lon, target_z, radius_tiles)
+            .map(|(region, tiles)| FfiFlyoverDiscovery {
+                region: region.map(Into::into),
+                tiles: tiles.into_iter().map(Into::into).collect(),
+            })
+            .map_err(|message| HoverFfiError::Runtime { message })
+    }
+
+    pub fn fetch_tiles_batch(
+        &self,
+        keys: Vec<FfiFlyoverTileKey>,
+        anchor_lat: f64,
+        anchor_lon: f64,
+        anchor_alt_m: f64,
+    ) -> Vec<FfiFlyoverTileMesh> {
+        let raw_keys: Vec<flyover::FlyoverTileKey> = keys.into_iter().map(Into::into).collect();
+        self.inner
+            .fetch_tiles_batch_enu(&raw_keys, anchor_lat, anchor_lon, anchor_alt_m)
+            .into_iter()
+            .map(|t| FfiFlyoverTileMesh {
+                key: t.key.into(),
+                origin_lat: t.origin_lla.0,
+                origin_lon: t.origin_lla.1,
+                origin_alt_wgs84_m: t.origin_lla.2,
+                min_up_m: t.min_up_m,
+                max_up_m: t.max_up_m,
+                vertex_count: t.vertex_count,
+                triangle_count: t.triangle_count,
+                submeshes: t
+                    .submeshes
+                    .into_iter()
+                    .map(|s| {
+                        let vertex_count = (s.positions_enu.len() / 3) as u32;
+                        let triangle_count = (s.indices.len() / 3) as u32;
+                        FfiFlyoverSubmesh {
+                            material_index: s.material_index,
+                            positions_enu_bytes: f32_slice_to_le_bytes(&s.positions_enu),
+                            normals_enu_bytes: f32_slice_to_le_bytes(&s.normals_enu),
+                            uvs_metal_bytes: f32_slice_to_le_bytes(&s.uvs_metal),
+                            indices_bytes: u32_slice_to_le_bytes(&s.indices),
+                            vertex_count,
+                            triangle_count,
+                        }
+                    })
+                    .collect(),
+                atlases: t
+                    .atlases
+                    .into_iter()
+                    .map(|(index, width, height, rgba_bytes)| FfiFlyoverAtlas {
+                        index,
+                        width,
+                        height,
+                        rgba_bytes,
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    pub fn export_scene_files(
+        &self,
+        keys: Vec<FfiFlyoverTileKey>,
+        anchor_lat: f64,
+        anchor_lon: f64,
+        anchor_alt_m: f64,
+        out_dir: String,
+        stem: String,
+    ) -> Result<String, HoverFfiError> {
+        let raw_keys: Vec<flyover::FlyoverTileKey> = keys.into_iter().map(Into::into).collect();
+        self.inner
+            .export_scene_files(
+                &raw_keys,
+                anchor_lat,
+                anchor_lon,
+                anchor_alt_m,
+                std::path::Path::new(&out_dir),
+                &stem,
             )
             .map(|p| p.to_string_lossy().into_owned())
             .map_err(|message| HoverFfiError::Runtime { message })

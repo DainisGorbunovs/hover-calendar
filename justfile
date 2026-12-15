@@ -20,6 +20,22 @@ build-look-around:
 look-around: build-look-around
     open ".build/Look Around.app"
 
+# Build and sign the native SwiftUI + Metal 3D Maps / Flyover explorer app.
+build-flyover:
+    ./scripts/build-flyover.sh
+
+# Build and launch the native SwiftUI + Metal 3D Maps / Flyover explorer app.
+flyover-app: build-flyover
+    open ".build/Flyover 3D.app"
+
+# Export stitched Apple 3D Maps / Flyover photogrammetry (.obj + .mtl + .png + .ply).
+flyover lat="51.48395" lon="-0.12772" zoom="17" radius="1" *args="":
+    cargo run --release -p hover-tools -- flyover --lat {{lat}} --lon {{lon}} --zoom {{zoom}} --radius {{radius}} {{args}}
+
+# Search or inspect worldwide Apple Flyover 3D regions from altitude-XXXX.xml.
+flyover-regions filter="":
+    cargo run --release -p hover-tools -- flyover --list-regions {{ if filter != "" { "--filter " + filter } else { "" } }}
+
 # Render the globe and its weather overlays to PNGs, no entitlement needed.
 preview output="":
     ./tools/render-globe.sh {{output}}

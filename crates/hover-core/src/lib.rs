@@ -1,7 +1,9 @@
 //! Core Rust library for Hover Calendar (Menu Calendar).
 
+pub mod flyover;
 pub mod globe;
 pub mod holidays;
+pub mod lzma1;
 pub mod mcp4_mesh;
 pub mod munin;
 pub mod satellite;

@@ -2,6 +2,7 @@
 
 mod boundaries;
 mod colour_scales;
+mod flyover;
 mod munin;
 mod satellite;
 
@@ -87,6 +88,36 @@ enum Command {
         #[arg(long, default_value_t = 8)]
         jobs: usize,
     },
+    /// Fetch and decode Apple 3D Maps / Flyover photogrammetry meshes (C3MM + C3M v3.7 + HEIC).
+    Flyover {
+        /// Latitude of target city/landmark (default: Vauxhall / Nine Elms, London).
+        #[arg(long, allow_hyphen_values = true, default_value_t = 51.48395)]
+        lat: f64,
+        /// Longitude of target city/landmark.
+        #[arg(long, allow_hyphen_values = true, default_value_t = -0.12772)]
+        lon: f64,
+        /// Slippy zoom level for C3M meshes (13..=17; 17 = highest detail + h=1 skyscrapers).
+        #[arg(long, default_value_t = 17)]
+        zoom: u32,
+        /// Tile radius around center (0 = 1x1 column, 1 = 3x3 neighborhood, 2 = 5x5).
+        #[arg(long, default_value_t = 1)]
+        radius: u32,
+        /// List available Apple Flyover regions worldwide (optionally narrowed by --filter or --lat/--lon).
+        #[arg(long)]
+        list_regions: bool,
+        /// Substring filter for --list-regions (e.g. "paris", "tokyo", "8519338").
+        #[arg(long)]
+        filter: Option<String>,
+        /// Metadata-only C3MM octree discovery without downloading C3M meshes.
+        #[arg(long)]
+        list: bool,
+        /// Also inspect covering style=17 global WGS84 DSM tile.
+        #[arg(long)]
+        dsm: bool,
+        /// Output directory (defaults to tools/flyover/<lat>_<lon>_z<z>/).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 #[tokio::main]
@@ -131,5 +162,29 @@ async fn main() -> Result<()> {
             jobs,
         })
         .await,
+        Command::Flyover {
+            lat,
+            lon,
+            zoom,
+            radius,
+            list_regions,
+            filter,
+            list,
+            dsm,
+            out,
+        } => {
+            flyover::run(flyover::Options {
+                lat,
+                lon,
+                zoom,
+                radius,
+                list_regions,
+                filter,
+                list_tiles: list,
+                dsm,
+                out,
+            })
+            .await
+        }
     }
 }

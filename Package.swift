@@ -45,6 +45,11 @@ let package = Package(
             dependencies: ["HoverCalendarKit"],
             path: "Sources/LookAround"
         ),
+        .executableTarget(
+            name: "Flyover3D",
+            dependencies: ["HoverCalendarKit"],
+            path: "Sources/Flyover3D"
+        ),
         .testTarget(
             name: "MenuCalendarTests",
             dependencies: ["MenuCalendar", "HoverCalendarKit"],
