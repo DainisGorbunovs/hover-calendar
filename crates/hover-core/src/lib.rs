@@ -2,6 +2,7 @@
 
 pub mod globe;
 pub mod holidays;
+pub mod satellite;
 pub mod solar;
 pub mod weather_endpoint;
 pub mod weather_forecast;

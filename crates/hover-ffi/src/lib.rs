@@ -1,8 +1,8 @@
 //! UniFFI 0.32 bindings exposing `hover-core` to the SwiftUI/Metal macOS app.
 
 use hover_core::{
-    globe, holidays, solar, weather_endpoint, weather_forecast, weather_scale, weather_store,
-    weather_tile,
+    globe, holidays, satellite, solar, weather_endpoint, weather_forecast, weather_scale,
+    weather_store, weather_tile,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -812,5 +812,67 @@ impl FfiLiveWeatherClient {
                 day_start_unix.zip(day_end_unix),
             )
             .map(map_field)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live on-demand Apple Maps style=7 satellite tile detail
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiSatelliteDetail {
+    pub zoom: u32,
+    pub west_mx: f64,
+    pub north_my: f64,
+    pub span_mx: f64,
+    pub span_my: f64,
+    pub width: u32,
+    pub height: u32,
+    /// Top-down RGBA8 sRGB bytes (`4 * width * height`); `alpha = 255` where loaded, `0` where missing.
+    pub rgba_bytes: Vec<u8>,
+}
+
+#[uniffi::export]
+pub fn satellite_needs_live_detail(
+    camera: FfiGlobeCamera,
+    viewport_width_pt: f64,
+    viewport_height_pt: f64,
+) -> bool {
+    satellite::SatelliteTilePlan::for_camera(camera.into(), viewport_width_pt, viewport_height_pt)
+        .is_some()
+}
+
+#[derive(uniffi::Object)]
+pub struct FfiLiveSatelliteClient {
+    inner: satellite::LiveSatelliteClient,
+}
+
+#[uniffi::export]
+impl FfiLiveSatelliteClient {
+    #[uniffi::constructor]
+    pub fn new() -> Result<Self, HoverFfiError> {
+        let inner = satellite::LiveSatelliteClient::new()
+            .map_err(|message| HoverFfiError::Init { message })?;
+        Ok(Self { inner })
+    }
+
+    pub fn load_detail(
+        &self,
+        camera: FfiGlobeCamera,
+        viewport_width_pt: f64,
+        viewport_height_pt: f64,
+    ) -> Option<FfiSatelliteDetail> {
+        self.inner
+            .load_detail(camera.into(), viewport_width_pt, viewport_height_pt)
+            .map(|d| FfiSatelliteDetail {
+                zoom: d.zoom,
+                west_mx: d.west_mx,
+                north_my: d.north_my,
+                span_mx: d.span_mx,
+                span_my: d.span_my,
+                width: d.width,
+                height: d.height,
+                rgba_bytes: d.rgba_bytes,
+            })
     }
 }

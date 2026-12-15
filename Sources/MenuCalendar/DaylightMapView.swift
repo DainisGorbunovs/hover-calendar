@@ -35,6 +35,7 @@ struct DaylightMapView: View {
     @State private var mapFocus = 0
     @State private var forecast: GlobeForecast?
     @State private var forecastKey: GlobeForecastKey?
+    @State private var satelliteDetail: GlobeSatelliteDetail?
     /// The camera the globe last fetched weather for. The fetch task keys off
     /// this rather than the live camera, so dragging never restarts the fetch
     /// or swaps the texture mid-gesture — it re-targets only once the camera
@@ -175,14 +176,26 @@ struct DaylightMapView: View {
         }
         // Debounce: every camera change re-keys this task and cancels the
         // previous sleep, so `fetchCamera` only catches up once the globe has
-        // been still for a moment. Until then the fetch task keeps drawing the
-        // last settled footprint, and the heatmap tracks the geography instead
-        // of jumping with every pointer move.
+        // been still for a moment. Until then the fetch tasks keep drawing the
+        // last settled footprint, and both weather heatmaps and live satellite
+        // detail stay pinned to the geography instead of jumping mid-gesture.
         .task(id: cameraGeneration) {
-            guard layer != .daylight, !regionalMap, pinchStart == nil, dragStart == nil else { return }
+            guard !regionalMap, pinchStart == nil, dragStart == nil else { return }
             try? await Task.sleep(nanoseconds: 140_000_000)
             guard !Task.isCancelled, pinchStart == nil, dragStart == nil else { return }
             fetchCamera = camera
+        }
+        .task(id: regionalMap ? nil : fetchCamera) {
+            guard let target = fetchCamera, !regionalMap else { return }
+            let viewport = CGSize(width: 270, height: 221)
+            guard LiveSatelliteTiles.shared.needsDetail(camera: target, viewport: viewport) else {
+                satelliteDetail = nil
+                return
+            }
+            if let detail = await LiveSatelliteTiles.shared.load(camera: target, viewport: viewport),
+               !Task.isCancelled {
+                satelliteDetail = detail
+            }
         }
         .onChange(of: regionalMap) { isRegional in
             if !isRegional { fetchCamera = camera }
@@ -212,11 +225,12 @@ struct DaylightMapView: View {
                                    select: { focus(on: $0, withFeedback: true) })
             } else if let metal {
                 GlobeScene(
-                    camera: camera, sun: sun, resources: metal, layer: layer, weather: forecast?.field, tiles: forecast?.tiles,
+                    camera: camera, sun: sun, resources: metal, layer: layer, weather: forecast?.field,
+                    tiles: forecast?.tiles, satellite: satelliteDetail,
                     instant: date, selectedID: active?.id,
                     select: { location in focus(on: location, withFeedback: true) },
                     input: input, devicePlace: location.place,
-                    zoomIn: { point, size in zoom(by: 1.52, around: point, in: size) }
+                    zoomIn: { point, size in zoom(by: 2.0, around: point, in: size) }
                 )
                 .simultaneousGesture(orbitGesture)
             } else if preparing {
@@ -522,7 +536,7 @@ struct DaylightMapView: View {
 
     private func focusedCamera(on city: WorldClockLocation) -> GlobeCamera {
         var target = camera.focused(on: city)
-        if layer != .daylight { target.zoom = max(1.12, camera.zoom) }
+        if layer != .daylight { target.zoom = max(GlobeCamera.overviewZoom, camera.zoom) }
         return target
     }
 
@@ -542,6 +556,7 @@ private struct GlobeScene: View {
     let layer: GlobeLayer
     let weather: AppleWeatherField?
     let tiles: GlobeTileField?
+    let satellite: GlobeSatelliteDetail?
     let instant: Date
     let selectedID: String?
     let select: (WorldClockLocation) -> Void
@@ -557,7 +572,7 @@ private struct GlobeScene: View {
             }
             ZStack {
                 GlobeMetalView(camera: camera, sun: sun, resources: resources, layer: layer,
-                               weather: weather, tiles: tiles, instant: instant)
+                               weather: weather, tiles: tiles, satellite: satellite, instant: instant)
                     .allowsHitTesting(false)
 
                 if layer != .daylight {

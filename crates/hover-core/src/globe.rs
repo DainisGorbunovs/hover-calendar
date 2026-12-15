@@ -4,8 +4,8 @@ use crate::solar::SolarPosition;
 use crate::weather_scale::GlobeLayer;
 
 pub const CAMERA_MIN_ZOOM: f64 = 0.78;
-pub const CAMERA_MAX_ZOOM: f64 = 7.20;
-pub const CAMERA_OVERVIEW_ZOOM: f64 = 1.02;
+pub const CAMERA_MAX_ZOOM: f64 = 1024.0;
+pub const CAMERA_OVERVIEW_ZOOM: f64 = 1.35;
 pub const CAMERA_CITY_ZOOM: f64 = 3.50;
 pub const WEATHER_REGION_SIDE: usize = 5;
 pub const WEATHER_MAP_ZOOM: f64 = 20.0;
@@ -75,9 +75,10 @@ impl GlobeCamera {
 
     pub fn orbit(&self, horizontal: f64, vertical: f64) -> Self {
         let sensitivity = 0.72 / self.zoom;
+        let cos_lat = self.latitude.to_radians().cos().max(0.35);
         Self {
             latitude: (self.latitude + vertical * sensitivity).clamp(-82.0, 82.0),
-            longitude: self.longitude - horizontal * sensitivity,
+            longitude: self.longitude - horizontal * sensitivity / cos_lat,
             zoom: self.zoom,
         }
     }
@@ -97,9 +98,10 @@ impl GlobeCamera {
         let requested = self.zoom * factor;
         let bounded = requested.clamp(CAMERA_MIN_ZOOM, maximum_zoom);
         let overflow = requested - bounded;
+        let elastic_cap = 0.14 * bounded;
         let target = bounded
             + if elastic {
-                0.14 * overflow / (0.14 + overflow.abs())
+                elastic_cap * overflow / (elastic_cap + overflow.abs())
             } else {
                 0.0
             };

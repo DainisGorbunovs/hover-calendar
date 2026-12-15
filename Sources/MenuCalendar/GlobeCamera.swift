@@ -10,8 +10,8 @@ struct GlobeCamera: Equatable {
     var zoom: Double
 
     static let minimumZoom = 0.78
-    static let maximumZoom = 7.20
-    static let overviewZoom = 1.02
+    static let maximumZoom = 1024.0
+    static let overviewZoom = 1.35
     static let cityZoom = 3.50
 
     var ffi: FfiGlobeCamera {

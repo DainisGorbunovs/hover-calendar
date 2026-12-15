@@ -1,5 +1,62 @@
 import MetalKit
 import SwiftUI
+#if canImport(HoverCalendarKit)
+import HoverCalendarKit
+#endif
+
+/// Stitched Mercator satellite detail patch loaded on demand in Rust when zoomed past the bundled z=5 map.
+struct GlobeSatelliteDetail: Sendable {
+    let identity: UUID
+    let zoom: UInt32
+    let westMx: Double
+    let northMy: Double
+    let spanMx: Double
+    let spanMy: Double
+    let width: Int
+    let height: Int
+    let rgba: Data
+}
+
+/// Thread-safe singleton bridge to `hover-core`'s bounded-LRU live Apple Maps satellite tile client.
+final class LiveSatelliteTiles: @unchecked Sendable {
+    static let shared = LiveSatelliteTiles()
+    private let client: FfiLiveSatelliteClient?
+
+    private init() {
+        client = try? FfiLiveSatelliteClient()
+    }
+
+    func needsDetail(camera: GlobeCamera, viewport: CGSize) -> Bool {
+        satelliteNeedsLiveDetail(
+            camera: camera.ffi,
+            viewportWidthPt: Double(viewport.width),
+            viewportHeightPt: Double(viewport.height)
+        )
+    }
+
+    func load(camera: GlobeCamera, viewport: CGSize) async -> GlobeSatelliteDetail? {
+        guard let client else { return nil }
+        let cam = camera.ffi
+        let w = Double(viewport.width)
+        let h = Double(viewport.height)
+        return await Task.detached(priority: .userInitiated) {
+            guard let detail = client.loadDetail(camera: cam, viewportWidthPt: w, viewportHeightPt: h) else {
+                return nil
+            }
+            return GlobeSatelliteDetail(
+                identity: UUID(),
+                zoom: detail.zoom,
+                westMx: detail.westMx,
+                northMy: detail.northMy,
+                spanMx: detail.spanMx,
+                spanMy: detail.spanMy,
+                width: Int(detail.width),
+                height: Int(detail.height),
+                rgba: detail.rgbaBytes
+            )
+        }.value
+    }
+}
 
 struct GlobeMetalView: NSViewRepresentable {
     let camera: GlobeCamera
@@ -8,6 +65,7 @@ struct GlobeMetalView: NSViewRepresentable {
     let layer: GlobeLayer
     let weather: AppleWeatherField?
     var tiles: GlobeTileField? = nil
+    var satellite: GlobeSatelliteDetail? = nil
     let instant: Date
 
     func makeCoordinator() -> GlobeMetalRenderer {
@@ -29,6 +87,7 @@ struct GlobeMetalView: NSViewRepresentable {
         context.coordinator.camera = camera
         context.coordinator.sun = sun
         context.coordinator.setWeather(weather, at: instant, layer: layer, tiles: tiles)
+        context.coordinator.setSatellite(satellite)
         let animated = layer == .wind && (weather != nil || tiles != nil) && !context.environment.accessibilityReduceMotion
         context.coordinator.animateWind = animated
         if view.isPaused == animated { view.isPaused = !animated }
@@ -53,6 +112,8 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
         let particlePipeline: MTLRenderPipelineState
         /// Stands in for the trails when no wind is drawn.
         let emptyTrail: MTLTexture
+        /// Stands in for high-res satellite detail when at overview zoom.
+        let emptySatellite: MTLTexture
 
         init?(dayURL: URL, nightURL: URL, cloudURL: URL) {
             guard let device = MTLCreateSystemDefaultDevice(),
@@ -61,10 +122,13 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
                     pixelFormat: .rgba16Unorm, width: 1, height: 1, mipmapped: false)),
                   let emptyTrail = device.makeTexture(descriptor: .texture2DDescriptor(
                     pixelFormat: .r16Float, width: 1, height: 1, mipmapped: false)),
+                  let emptySatellite = device.makeTexture(descriptor: .texture2DDescriptor(
+                    pixelFormat: .rgba8Unorm_srgb, width: 1, height: 1, mipmapped: false)),
                   let colorRamps = Self.makeColorRamps(device: device)
             else { return nil }
             self.emptyWeather = emptyWeather
             self.emptyTrail = emptyTrail
+            self.emptySatellite = emptySatellite
             self.colorRamps = colorRamps
             var zero = SIMD4<UInt16>.zero
             emptyWeather.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0,
@@ -72,6 +136,9 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
             var noTrail: UInt16 = 0
             emptyTrail.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0,
                                withBytes: &noTrail, bytesPerRow: MemoryLayout<UInt16>.stride)
+            var noSatellite: UInt32 = 0
+            emptySatellite.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0,
+                                   withBytes: &noSatellite, bytesPerRow: 4)
             do {
                 let library = try device.makeLibrary(source: GlobeMetalRenderer.shader, options: nil)
                 let descriptor = MTLRenderPipelineDescriptor()
@@ -194,6 +261,10 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
     /// Full-globe fallback texture for live tile mode, reused across pans.
     private var backdropIdentity: UUID?
     private var backdropTexture: MTLTexture?
+    /// High-resolution Mercator satellite patch for deep zoom.
+    private var satelliteIdentity: UUID?
+    private var satelliteTexture: MTLTexture?
+    private var satelliteRect: SIMD4<Float> = .zero
 
     /// Made the first time the wind layer is shown.
     private lazy var particles: WindParticles? = WindParticles(resources: resources)
@@ -212,10 +283,41 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
         var weatherRegion: SIMD4<Float>
         var weatherState: SIMD4<Float>
         var weatherScale: SIMD4<Float>
+        var satelliteRect: SIMD4<Float>
     }
 
     init(resources: Resources) {
         self.resources = resources
+    }
+
+    func setSatellite(_ detail: GlobeSatelliteDetail?) {
+        guard let detail else {
+            satelliteIdentity = nil
+            satelliteTexture = nil
+            satelliteRect = .zero
+            return
+        }
+        guard satelliteIdentity != detail.identity else { return }
+        let width = detail.width, height = detail.height
+        guard width > 0, height > 0, detail.rgba.count == width * height * 4,
+              let texture = resources.device.makeTexture(descriptor: .texture2DDescriptor(
+                pixelFormat: .rgba8Unorm_srgb, width: width, height: height, mipmapped: true))
+        else { return }
+        detail.rgba.withUnsafeBytes { bytes in
+            if let address = bytes.baseAddress {
+                texture.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0,
+                                withBytes: address, bytesPerRow: width * 4)
+            }
+        }
+        if let command = resources.queue.makeCommandBuffer(), let blit = command.makeBlitCommandEncoder() {
+            blit.generateMipmaps(for: texture)
+            blit.endEncoding()
+            command.commit()
+        }
+        satelliteIdentity = detail.identity
+        satelliteTexture = texture
+        satelliteRect = SIMD4(Float(detail.westMx), Float(detail.northMy),
+                              Float(detail.spanMx), Float(detail.spanMy))
     }
 
     func setWeather(_ field: AppleWeatherField?, at instant: Date, layer: GlobeLayer, tiles: GlobeTileField? = nil) {
@@ -359,14 +461,15 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
             east: [-sin(lon), cos(lon), 0, 0],
             north: [-sin(lat) * cos(lon), -sin(lat) * sin(lon), cos(lat), 0],
             sun: [cos(solarLat) * cos(solarLon), cos(solarLat) * sin(solarLon), sin(solarLat), 0],
-            viewport: [Float(view.drawableSize.width) / diameter, Float(view.drawableSize.height) / diameter, .pi * diameter, 0],
+            viewport: [Float(view.drawableSize.width) / diameter, Float(view.drawableSize.height) / diameter, .pi * diameter, Float(camera.zoom)],
             weatherRegion: weatherBounds,
             weatherState: [Float(drawnLayer.rawValue), cachedTileMode,
                            Float(drawnLayer.overlayOpacity), Float(GlobeLayer.allCases.count + 1)],
             weatherScale: [Float(GlobeLayer.wind.domain.upperBound),
                            Float(WeatherSample.windComponentLimit),
                            cachedTileMode > 0.5 ? (hasBackdrop ? 1 : 0) : (blend?.progress ?? 0),
-                           blend == nil ? -1 : (weatherCoverage == .point ? 1 : 0)]
+                           blend == nil ? -1 : (weatherCoverage == .point ? 1 : 0)],
+            satelliteRect: satelliteTexture == nil ? .zero : satelliteRect
         )
 
         encoder.setRenderPipelineState(resources.pipeline)
@@ -380,6 +483,7 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
                                                : (blend?.later ?? resources.emptyWeather), index: 5)
         encoder.setFragmentTexture(trail, index: 6)
         encoder.setFragmentTexture(resources.borders, index: 7)
+        encoder.setFragmentTexture(satelliteTexture ?? resources.emptySatellite, index: 8)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
         buffer.present(drawable)
@@ -396,7 +500,7 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
     };
 
     struct Uniforms {
-        float4 front, east, north, sun, viewport, weatherRegion, weatherState, weatherScale;
+        float4 front, east, north, sun, viewport, weatherRegion, weatherState, weatherScale, satelliteRect;
     };
 
     vertex Vertex globeVertex(uint index [[vertex_id]]) {
@@ -558,7 +662,8 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
                                   texture2d<float> ramps [[texture(4)]],
                                   texture2d<float> weatherLater [[texture(5)]],
                                   texture2d<float> trails [[texture(6)]],
-                                  texture2d<float> borders [[texture(7)]]) {
+                                  texture2d<float> borders [[texture(7)]],
+                                  texture2d<float> satelliteDetail [[texture(8)]]) {
         constexpr sampler imagery(s_address::repeat, t_address::clamp_to_edge,
                                    min_filter::linear, mag_filter::linear, mip_filter::linear);
         const float cloudRadius = 1.009;
@@ -586,15 +691,37 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
         float lightLevel = max(0.0, log2(float(night.get_width()) * footprint));
         float cloudLevel = max(0.0, log2(float(clouds.get_width()) * footprint));
         float3 terrain = day.sample(imagery, uv, level(terrainLevel)).rgb;
+        if (globe.satelliteRect.z > 0.0) {
+            float latRad = (0.5 - uv.y) * 3.14159265359;
+            if (abs(latRad) < 1.4844222) {
+                float my = 0.5 - asinh(tan(latRad)) / (2.0 * 3.14159265359);
+                float dx = fract(uv.x - globe.satelliteRect.x);
+                float2 suv = float2(dx / globe.satelliteRect.z,
+                                    (my - globe.satelliteRect.y) / globe.satelliteRect.w);
+                if (all(suv >= 0.0) && all(suv <= 1.0)) {
+                    constexpr sampler detailSampler(address::clamp_to_edge,
+                                                    min_filter::linear, mag_filter::linear, mip_filter::linear);
+                    float detailWorldWidth = float(satelliteDetail.get_width()) / max(globe.satelliteRect.z, 1e-6);
+                    float detailLevel = max(0.0, log2(detailWorldWidth * footprint / max(cos(latRad), 0.1)) - 0.5);
+                    float edgeX = min(smoothstep(0.0, 0.035, suv.x), smoothstep(0.0, 0.035, 1.0 - suv.x));
+                    float edgeY = min(smoothstep(0.0, 0.035, suv.y), smoothstep(0.0, 0.035, 1.0 - suv.y));
+                    float4 detail = satelliteDetail.sample(detailSampler, suv, level(detailLevel));
+                    terrain = mix(terrain, detail.rgb, detail.a * min(edgeX, edgeY));
+                }
+            }
+        }
         float3 lights = night.sample(imagery, uv, level(lightLevel)).rgb;
         float daylight = smoothstep(-0.105, 0.055, incidence);
         float twilight = 4.0 * daylight * (1.0 - daylight);
         float irradiance = 0.25 + 0.75 * sqrt(saturate(incidence));
 
+        // Smoothly clear the static NASA cloud layer as the camera zooms into regional/city satellite views.
+        float cloudFade = 1.0 - smoothstep(2.4, 6.5, globe.viewport.w);
+
         // Follow the actual light ray up to the cloud shell to cast a separate shadow on the terrain.
         float lightDistance = sqrt(incidence * incidence + cloudRadius * cloudRadius - 1.0) - incidence;
         float3 shadowDirection = normalize(normal + globe.sun.xyz * lightDistance);
-        float shadowCover = smoothstep(0.26, 0.90, clouds.sample(imagery, earthUV(shadowDirection), level(cloudLevel)).r);
+        float shadowCover = smoothstep(0.26, 0.90, clouds.sample(imagery, earthUV(shadowDirection), level(cloudLevel)).r) * cloudFade;
         float cloudShadow = shadowCover * smoothstep(0.0, 0.20, incidence) * 0.33;
         float3 sunlit = (terrain * irradiance + float3(0.002, 0.010, 0.034) * irradiance) * (1.0 - cloudShadow);
 
@@ -605,24 +732,27 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
         float glint = pow(saturate(dot(normal, halfway)), 64.0) * ocean * daylight * (1.0 - shadowCover);
         sunlit += float3(0.14, 0.23, 0.28) * glint;
 
-        float3 shadow = lights * 1.55 + terrain * 0.035 + float3(0.002, 0.003, 0.008);
+        float nightTerrain = mix(0.035, 0.14, 1.0 - cloudFade);
+        float3 shadow = lights * 1.55 + terrain * nightTerrain + float3(0.002, 0.003, 0.008);
         float3 surface = mix(shadow, sunlit, daylight) + twilight * float3(0.025, 0.011, 0.017);
         float air = pow(1.0 - saturate(depth), 3.0);
         surface += air * mix(float3(0.010, 0.023, 0.055), float3(0.05, 0.16, 0.38), rimSunlight);
         float silhouette = 1.0 - smoothstep(1.0 - edgeWidth, 1.0 + edgeWidth, distance);
         float3 scene = mix(space, surface, silhouette);
 
-        float cloudDepth = sqrt(max(0.0001, cloudRadius * cloudRadius - dot(disk, disk)));
-        float3 cloudNormal = normalize(globe.front.xyz * cloudDepth + globe.east.xyz * disk.x + globe.north.xyz * disk.y);
-        float cloudSun = dot(cloudNormal, globe.sun.xyz);
-        float cloudLight = smoothstep(-0.115, 0.10, cloudSun);
-        float mask = clouds.sample(imagery, earthUV(cloudNormal), level(cloudLevel)).r;
-        float coverage = smoothstep(0.22, 0.88, mask) * (0.64 + air * 0.13);
-        float3 cloudColor = mix(float3(0.013, 0.022, 0.046),
-                                float3(0.88, 0.94, 1.04) * (0.33 + 0.67 * sqrt(saturate(cloudSun))),
-                                cloudLight);
-        float edge = 1.0 - smoothstep(cloudRadius - edgeWidth, cloudRadius + edgeWidth, distance);
-        scene = mix(scene, cloudColor, coverage * edge);
+        if (cloudFade > 0.001) {
+            float cloudDepth = sqrt(max(0.0001, cloudRadius * cloudRadius - dot(disk, disk)));
+            float3 cloudNormal = normalize(globe.front.xyz * cloudDepth + globe.east.xyz * disk.x + globe.north.xyz * disk.y);
+            float cloudSun = dot(cloudNormal, globe.sun.xyz);
+            float cloudLight = smoothstep(-0.115, 0.10, cloudSun);
+            float mask = clouds.sample(imagery, earthUV(cloudNormal), level(cloudLevel)).r;
+            float coverage = smoothstep(0.22, 0.88, mask) * (0.64 + air * 0.13) * cloudFade;
+            float3 cloudColor = mix(float3(0.013, 0.022, 0.046),
+                                    float3(0.88, 0.94, 1.04) * (0.33 + 0.67 * sqrt(saturate(cloudSun))),
+                                    cloudLight);
+            float edge = 1.0 - smoothstep(cloudRadius - edgeWidth, cloudRadius + edgeWidth, distance);
+            scene = mix(scene, cloudColor, coverage * edge);
+        }
         if (globe.weatherState.x > 0.0 && distance < 1.0) {
             float available = 0.0;
             float4 weatherLayer = float4(0.0);

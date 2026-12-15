@@ -20,6 +20,9 @@ let package = Package(
             dependencies: ["hover_ffiFFI"],
             path: "Sources/HoverCalendarKit",
             linkerSettings: [
+                .linkedFramework("CoreFoundation"),
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("ImageIO"),
                 .linkedFramework("Security"),
                 .linkedFramework("SystemConfiguration"),
                 .unsafeFlags(["-Xlinker", "-force_load", "-Xlinker", rustLib]),

@@ -110,11 +110,13 @@ enum RenderGlobe {
         }
 
         func render(_ name: String, camera: GlobeCamera, layer: GlobeLayer, at instant: Date,
-                    from source: AppleWeatherField? = nil, tiles: GlobeTileField? = nil) {
+                    from source: AppleWeatherField? = nil, tiles: GlobeTileField? = nil,
+                    satellite: GlobeSatelliteDetail? = nil) {
             renderer.camera = camera
             renderer.sun = SolarPosition(at: instant)
             renderer.animateWind = layer == .wind
             renderer.setWeather(layer == .daylight ? nil : source ?? field, at: instant, layer: layer, tiles: tiles)
+            renderer.setSatellite(satellite)
             guard let drawable = view.currentDrawable else {
                 FileHandle.standardError.write(Data("no drawable offscreen\n".utf8))
                 exit(2)
@@ -124,13 +126,17 @@ enum RenderGlobe {
             write(drawable.texture, named: name)
         }
 
-        // The opening view, and a city in focus.
+        // The opening view, a city in focus, and a deep live-satellite zoom.
         render("globe-default.png",
                camera: GlobeCamera.overview(sun: SolarPosition(at: base), home: home),
                layer: .daylight, at: base)
         render("globe-city.png",
                camera: GlobeCamera.overview(sun: SolarPosition(at: base), home: home).focused(on: home),
                layer: .daylight, at: base)
+        let deepCamera = GlobeCamera(latitude: home.latitude, longitude: home.longitude, zoom: 1024.0)
+        let deepDetail = await LiveSatelliteTiles.shared.load(
+            camera: deepCamera, viewport: CGSize(width: 270, height: 221))
+        render("globe-deep.png", camera: deepCamera, layer: .daylight, at: base, satellite: deepDetail)
 
         // Each weather layer over its region, and the blend across one hour.
         let weatherCamera = GlobeCamera(latitude: region.latitude, longitude: region.longitude,

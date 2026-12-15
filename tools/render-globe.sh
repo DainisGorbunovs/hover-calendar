@@ -30,6 +30,9 @@ swiftc -O \
     "$sources/GlobeMetalView.swift" \
     "$project_dir/tools/render-globe.swift" \
     "$project_dir/target/release/libhover_ffi.a" \
+    -framework CoreFoundation \
+    -framework CoreGraphics \
+    -framework ImageIO \
     -framework Security \
     -framework SystemConfiguration \
     -parse-as-library \
