@@ -1088,7 +1088,7 @@ impl LiveMuninClient {
             .map_err(|e| format!("tokio init failed: {e}"))?;
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(20))
-            .pool_max_idle_per_host(12)
+            .pool_max_idle_per_host(20)
             .build()
             .map_err(|e| format!("http client init failed: {e}"))?;
         let cache_dir = default_munin_cache_dir();
@@ -1127,7 +1127,8 @@ impl LiveMuninClient {
     pub fn load_tile(&self, z: u32, x: u32, y: u32) -> Result<MuninTileData, String> {
         let md = self.get_or_fetch_metadata_tile(z, x, y)?;
         let roots = self.archive_roots.lock().unwrap().clone();
-        Ok(self.build_tile_data(z, x, y, &md, &roots))
+        let cached_dirs = self.cached_pano_dir_names();
+        Ok(self.build_tile_data(z, x, y, &md, &roots, &cached_dirs))
     }
 
     pub fn load_tile_at(&self, lat: f64, lon: f64) -> Result<MuninTileData, String> {
@@ -1164,7 +1165,7 @@ impl LiveMuninClient {
         if !to_fetch.is_empty() {
             let fetched: Vec<(u32, u32, u32, Option<MetadataTile>)> =
                 self.runtime.block_on(async move {
-                    let sem = Arc::new(tokio::sync::Semaphore::new(10));
+                    let sem = Arc::new(tokio::sync::Semaphore::new(16));
                     let mut set = tokio::task::JoinSet::new();
                     for (z, x, y) in to_fetch {
                         let sem = sem.clone();
@@ -1217,9 +1218,10 @@ impl LiveMuninClient {
             }
         }
 
+        let cached_dirs = self.cached_pano_dir_names();
         let mut out = Vec::with_capacity(ready.len());
         for (z, x, y, md) in ready {
-            out.push(self.build_tile_data(z, x, y, &md, &roots));
+            out.push(self.build_tile_data(z, x, y, &md, &roots, &cached_dirs));
         }
         out
     }
@@ -1231,6 +1233,7 @@ impl LiveMuninClient {
         y: u32,
         md: &MetadataTile,
         roots: &[PathBuf],
+        cached_dirs: &HashSet<String>,
     ) -> MuninTileData {
         let local_ids = self.collect_local_pano_ids(z, x, y, roots);
         let mut stops = Vec::with_capacity(md.panos.len());
@@ -1245,7 +1248,9 @@ impl LiveMuninClient {
                 .map(|f| md.camera_profile_for(p, f).into())
                 .collect();
             let has_local = local_ids.contains(&p.imdata_id)
-                || self.has_cached_pano(p.imdata_id, build_id, min_lod);
+                || (!cached_dirs.is_empty()
+                    && cached_dirs.contains(&format!("{}_{}", p.imdata_id, build_id))
+                    && self.has_cached_pano(p.imdata_id, build_id, min_lod));
             stops.push(MuninStop {
                 imdata_id: p.imdata_id,
                 build_id,
@@ -1435,6 +1440,19 @@ impl LiveMuninClient {
             }
         }
         ids
+    }
+
+    fn cached_pano_dir_names(&self) -> HashSet<String> {
+        let mut names = HashSet::new();
+        let Ok(entries) = std::fs::read_dir(self.cache_dir.join("panos")) else {
+            return names;
+        };
+        for entry in entries.flatten() {
+            if let Some(s) = entry.file_name().to_str() {
+                names.insert(s.to_owned());
+            }
+        }
+        names
     }
 
     fn has_cached_pano(&self, imdata_id: u64, build_id: u64, lod: u32) -> bool {

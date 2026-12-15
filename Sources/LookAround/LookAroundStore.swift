@@ -8,10 +8,16 @@ import simd
 
 @MainActor
 final class LookAroundStore: ObservableObject {
-    /// Maximum number of `z=17` tiles (~200x300m each) to auto-scan at once for the visible map.
-    /// 36 tiles (~6x6 = ~1.2x1.8 km) lights up an entire town center in ~250ms without spamming
-    /// requests when zoomed out to regional/country level.
-    static let maxAutoScanTiles = 36
+    /// Full street-level auto-scan limit (`z=17` tiles are ~190×190 m at UK latitudes, ~305 m at
+    /// equator). 225 tiles (~15×15 ≈ 2.9×2.9 km) covers an entire town/neighborhood like Cheam +
+    /// Sutton and streams onto the map in waves of 24 tiles (~200 ms per wave).
+    static let maxFullScanTiles = 225
+    /// Wider regional/valley overview probe limit (~60×60 `z=17` tiles ≈ 11×11 km). Above
+    /// `maxFullScanTiles` and up to this ceiling we sample a globally-aligned sparse grid of
+    /// ~36 tiles so panning across mountains or boroughs still reveals Look Around regions.
+    static let maxProbeScanTiles = 3600
+    /// Number of tiles fetched per streaming wave (16 concurrent HTTP/2 streams in Rust).
+    static let scanWaveSize = 24
 
     let renderer: LookAroundPanoramaRenderer
     private let client: FfiLiveMuninClient
@@ -48,6 +54,7 @@ final class LookAroundStore: ObservableObject {
     }
     @Published var isScanningCoverage = false
     @Published var mapZoomTooWideForScan = false
+    @Published var mapScanIsOverviewProbe = false
     @Published var mapViewHasNoCoverage = false
     @Published var scanningTileCount = 0
 
@@ -214,15 +221,19 @@ final class LookAroundStore: ObservableObject {
         let rows = Int(y1) - Int(y0) + 1
         let total = cols * rows
 
-        if total > Self.maxAutoScanTiles || cols > 12 || rows > 12 {
+        if total > Self.maxProbeScanTiles || cols > 80 || rows > 80 {
             mapZoomTooWideForScan = true
+            mapScanIsOverviewProbe = false
             mapViewHasNoCoverage = false
             coverageScanTask?.cancel()
             isScanningCoverage = false
+            scanningTileCount = 0
             return
         }
 
         mapZoomTooWideForScan = false
+        let isOverviewProbe = (total > Self.maxFullScanTiles || cols > 24 || rows > 24)
+        mapScanIsOverviewProbe = isOverviewProbe
         guard autoScanCoverage else {
             mapViewHasNoCoverage = false
             return
@@ -232,48 +243,99 @@ final class LookAroundStore: ObservableObject {
         let centerY = Double(y0 + y1) * 0.5
         var visibleKeys: [String] = []
         var missing: [(FfiMuninTileCoord, Double)] = []
-        for x in x0...x1 {
-            for y in y0...y1 {
-                let key = "17/\(x)/\(y)"
-                visibleKeys.append(key)
-                if !scannedTileKeys.contains(key) {
-                    let dist = hypot(Double(x) - centerX, Double(y) - centerY)
-                    missing.append((FfiMuninTileCoord(z: 17, x: x, y: y), dist))
+
+        if isOverviewProbe {
+            // Sample a globally-aligned stride grid (~25–42 tiles) so small pans reuse already
+            // probed tiles instead of re-querying shifted coordinates.
+            let stride = UInt32(max(2, Int(ceil(sqrt(Double(total) / 36.0)))))
+            let startX = ((x0 + stride - 1) / stride) * stride
+            let startY = ((y0 + stride - 1) / stride) * stride
+            var xs: [UInt32] = []
+            var cx = startX
+            while cx <= x1 {
+                xs.append(cx)
+                cx += stride
+            }
+            if xs.isEmpty { xs.append((x0 + x1) / 2) }
+            var ys: [UInt32] = []
+            var cy = startY
+            while cy <= y1 {
+                ys.append(cy)
+                cy += stride
+            }
+            if ys.isEmpty { ys.append((y0 + y1) / 2) }
+
+            for x in xs {
+                for y in ys {
+                    let key = "17/\(x)/\(y)"
+                    visibleKeys.append(key)
+                    if !scannedTileKeys.contains(key) {
+                        let dist = hypot(Double(x) - centerX, Double(y) - centerY)
+                        missing.append((FfiMuninTileCoord(z: 17, x: x, y: y), dist))
+                    }
+                }
+            }
+        } else {
+            for x in x0...x1 {
+                for y in y0...y1 {
+                    let key = "17/\(x)/\(y)"
+                    visibleKeys.append(key)
+                    if !scannedTileKeys.contains(key) {
+                        let dist = hypot(Double(x) - centerX, Double(y) - centerY)
+                        missing.append((FfiMuninTileCoord(z: 17, x: x, y: y), dist))
+                    }
                 }
             }
         }
+
         guard !missing.isEmpty else {
             isScanningCoverage = false
-            mapViewHasNoCoverage = visibleKeys.allSatisfy { (tilesByKey[$0]?.isEmpty ?? true) }
+            scanningTileCount = 0
+            mapViewHasNoCoverage = !isOverviewProbe
+                && visibleKeys.allSatisfy { (tilesByKey[$0]?.isEmpty ?? true) }
             return
         }
 
         missing.sort { $0.1 < $1.1 }
-        let coords = missing.map(\.0)
+        let allCoords = missing.map(\.0)
 
         coverageScanTask?.cancel()
         let munin = client
         coverageScanTask = Task {
-            // Brief 200ms debounce so continuous map panning doesn't fire intermediate batches.
-            try? await Task.sleep(nanoseconds: 200_000_000)
+            // Brief 160ms debounce so continuous map dragging doesn't fire intermediate batches.
+            try? await Task.sleep(nanoseconds: 160_000_000)
             guard !Task.isCancelled else { return }
 
             self.isScanningCoverage = true
             self.mapViewHasNoCoverage = false
-            self.scanningTileCount = coords.count
+            var remaining = allCoords.count
+            self.scanningTileCount = remaining
 
-            let loaded = await Task.detached(priority: .utility) {
-                munin.loadTilesBatch(coords: coords)
-            }.value
+            // Stream in waves from viewport center outward so street dots appear within ~200 ms.
+            var idx = 0
+            while idx < allCoords.count {
+                guard !Task.isCancelled else { return }
+                let end = min(idx + Self.scanWaveSize, allCoords.count)
+                let wave = Array(allCoords[idx..<end])
+                idx = end
 
-            guard !Task.isCancelled else { return }
-            for c in coords {
-                self.scannedTileKeys.insert("\(c.z)/\(c.x)/\(c.y)")
+                let loaded = await Task.detached(priority: .utility) {
+                    munin.loadTilesBatch(coords: wave)
+                }.value
+
+                guard !Task.isCancelled else { return }
+                for c in wave {
+                    self.scannedTileKeys.insert("\(c.z)/\(c.x)/\(c.y)")
+                }
+                self.mergeTilesBatch(loaded, markScanned: true)
+                remaining = max(0, remaining - wave.count)
+                self.scanningTileCount = remaining
             }
-            self.mergeTilesBatch(loaded, markScanned: true)
+
             self.isScanningCoverage = false
             self.scanningTileCount = 0
-            self.mapViewHasNoCoverage = visibleKeys.allSatisfy { (self.tilesByKey[$0]?.isEmpty ?? true) }
+            self.mapViewHasNoCoverage = !isOverviewProbe
+                && visibleKeys.allSatisfy { (self.tilesByKey[$0]?.isEmpty ?? true) }
         }
     }
 
@@ -395,10 +457,19 @@ final class LookAroundStore: ObservableObject {
     private func mergeTilesBatch(_ ffiTiles: [FfiMuninTileData], markScanned: Bool) {
         guard !ffiTiles.isEmpty else { return }
         var anyChanged = false
+        var touchedActiveNeighborhood = false
+        let curStop = activeStop
         for ffiTile in ffiTiles {
             let key = "\(ffiTile.z)/\(ffiTile.x)/\(ffiTile.y)"
             if markScanned {
                 scannedTileKeys.insert(key)
+            }
+            if let cur = curStop,
+               ffiTile.z == cur.tileZ,
+               abs(Int(ffiTile.x) - Int(cur.tileX)) <= 1,
+               abs(Int(ffiTile.y) - Int(cur.tileY)) <= 1
+            {
+                touchedActiveNeighborhood = true
             }
             let incoming = ffiTile.stops.map(LookAroundStop.init)
             var byId: [UInt64: LookAroundStop] = [:]
@@ -426,7 +497,7 @@ final class LookAroundStore: ObservableObject {
         tileBuckets = Array(tileBucketsByKey.values)
         totalStopCount = tilesByKey.values.reduce(0) { $0 + $1.count }
         stopsRevision += 1
-        if let cur = activeStop {
+        if touchedActiveNeighborhood, let cur = curStop {
             recomputeNeighborsAndEras(for: cur)
         }
     }

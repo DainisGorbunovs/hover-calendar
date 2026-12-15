@@ -599,7 +599,11 @@ struct LookAroundRootView: View {
                         ProgressView()
                             .controlSize(.small)
                             .scaleEffect(0.72)
-                        Text("Scanning \(store.scanningTileCount) tile(s)…")
+                        Text(
+                            store.mapScanIsOverviewProbe
+                                ? "Probing \(store.scanningTileCount) spot(s)…"
+                                : "Scanning \(store.scanningTileCount) tile(s)…"
+                        )
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(.white)
                     }
@@ -625,7 +629,26 @@ struct LookAroundRootView: View {
                     }
                     .buttonStyle(.plain)
                     .padding(.top, 10)
-                    .help("Zoom into town-center scale to discover all explorable Look Around streets")
+                    .help("Zoom into town scale to discover every explorable Look Around street")
+                } else if store.mapScanIsOverviewProbe && store.autoScanCoverage {
+                    Button {
+                        store.requestMapZoomToScan()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "plus.magnifyingglass")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(Color.cyan)
+                            Text("Overview · Zoom in for all streets")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(.white)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .smokedGlass(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 10)
+                    .help("Sparse regional probe active — zoom in to fill in every single street")
                 } else if store.mapViewHasNoCoverage && store.autoScanCoverage {
                     Text("No Look Around coverage here")
                         .font(.system(size: 10.5, weight: .medium))

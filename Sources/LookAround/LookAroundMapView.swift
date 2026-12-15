@@ -34,8 +34,16 @@ final class LookAroundStopsOverlay: NSObject, MKOverlay {
 }
 
 final class LookAroundStopsOverlayRenderer: MKOverlayRenderer {
-    var buckets: [LookAroundTileBucket] = []
-    var comparisonStop: LookAroundStop?
+    private let stateLock = NSLock()
+    private var buckets: [LookAroundTileBucket] = []
+    private var comparisonStop: LookAroundStop?
+
+    func update(buckets: [LookAroundTileBucket], comparisonStop: LookAroundStop?) {
+        stateLock.lock()
+        self.buckets = buckets
+        self.comparisonStop = comparisonStop
+        stateLock.unlock()
+    }
 
     static func color(forYear year: Int) -> NSColor {
         switch year {
@@ -48,29 +56,34 @@ final class LookAroundStopsOverlayRenderer: MKOverlayRenderer {
     }
 
     override func draw(_ mapRect: MKMapRect, zoomScale: MKZoomScale, in context: CGContext) {
+        stateLock.lock()
+        let snapshotBuckets = buckets
+        let snapshotComp = comparisonStop
+        stateLock.unlock()
+
         let invScale = 1.0 / max(zoomScale, 1e-6)
         // Zoom-adaptive dot size & stride so street-level stops stay crisp AND zoomed-out
-        // discovered neighborhoods remain visible without drawing 50k sub-pixel specks.
+        // discovered neighborhoods / overview probes pop clearly on satellite imagery.
         let screenRadius: CGFloat
         let stride: Int
         if zoomScale >= 0.04 {
             screenRadius = 3.5
             stride = 1
         } else if zoomScale >= 0.015 {
-            screenRadius = 2.8
+            screenRadius = 2.9
             stride = 2
         } else if zoomScale >= 0.005 {
-            screenRadius = 2.4
+            screenRadius = 2.7
             stride = 4
         } else {
-            screenRadius = 2.2
+            screenRadius = 2.8
             stride = 8
         }
         let dotRadius = screenRadius * invScale
         let ringWidth = max(1.25 * invScale, 0.25)
         let padRect = mapRect.insetBy(dx: -dotRadius * 4, dy: -dotRadius * 4)
 
-        for bucket in buckets {
+        for bucket in snapshotBuckets {
             guard bucket.bounds.intersects(padRect) else { continue }
             let dots = bucket.dots
             var i = 0
@@ -96,7 +109,7 @@ final class LookAroundStopsOverlayRenderer: MKOverlayRenderer {
             }
         }
 
-        if let comp = comparisonStop {
+        if let comp = snapshotComp {
             let pt = point(for: MKMapPoint(comp.coordinate))
             let r = dotRadius * 1.9
             let rect = CGRect(x: pt.x - r, y: pt.y - r, width: r * 2, height: r * 2)
@@ -261,8 +274,10 @@ struct LookAroundMapView: NSViewRepresentable {
             coord.lastStopsRevision = store.stopsRevision
             coord.lastCompId = compId
             if let r = coord.stopsRenderer {
-                r.buckets = store.tileBuckets
-                r.comparisonStop = store.splitCompareEnabled ? store.comparisonStop : nil
+                r.update(
+                    buckets: store.tileBuckets,
+                    comparisonStop: store.splitCompareEnabled ? store.comparisonStop : nil
+                )
                 r.setNeedsDisplay()
             }
         }
@@ -281,8 +296,8 @@ struct LookAroundMapView: NSViewRepresentable {
             coord.lastZoomToScanToken = store.mapZoomToScanToken
             let region = MKCoordinateRegion(
                 center: mapView.centerCoordinate,
-                latitudinalMeters: 900,
-                longitudinalMeters: 900
+                latitudinalMeters: 1600,
+                longitudinalMeters: 1600
             )
             mapView.setRegion(region, animated: true)
         } else if coord.lastRecenterToken != store.mapRecenterToken {
@@ -343,8 +358,10 @@ struct LookAroundMapView: NSViewRepresentable {
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
             if let cov = overlay as? LookAroundStopsOverlay {
                 let r = LookAroundStopsOverlayRenderer(overlay: cov)
-                r.buckets = store.tileBuckets
-                r.comparisonStop = store.splitCompareEnabled ? store.comparisonStop : nil
+                r.update(
+                    buckets: store.tileBuckets,
+                    comparisonStop: store.splitCompareEnabled ? store.comparisonStop : nil
+                )
                 stopsRenderer = r
                 lastStopsRevision = store.stopsRevision
                 return r
