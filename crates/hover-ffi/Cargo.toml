@@ -1,0 +1,16 @@
+[package]
+name = "hover-ffi"
+description = "UniFFI bindings exposing hover-core to the SwiftUI/Metal macOS app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["lib", "staticlib", "cdylib"]
+name = "hover_ffi"
+
+[dependencies]
+hover-core.workspace = true
+thiserror.workspace = true
+uniffi.workspace = true

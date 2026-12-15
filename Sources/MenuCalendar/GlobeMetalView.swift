@@ -165,20 +165,8 @@ final class GlobeMetalRenderer: NSObject, MTKViewDelegate {
                 pixelFormat: .rgba8Unorm_srgb, width: width, height: rows, mipmapped: false)
             guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
 
-            var pixels = [UInt8](repeating: 0, count: width * rows * 4)
-            for row in 1..<rows {
-                let layer = GlobeLayer(rawValue: row)
-                let stops = layer?.colorStops ?? WeatherColorScale.precipitationRadar
-                for column in 0..<width {
-                    let position = Double(column) / Double(width - 1)
-                    let color = WeatherColorScale.color(in: stops, at: layer?.value(at: position) ?? (5 + 50 * position))
-                    let offset = (row * width + column) * 4
-                    pixels[offset] = UInt8((color.r * 255).rounded())
-                    pixels[offset + 1] = UInt8((color.g * 255).rounded())
-                    pixels[offset + 2] = UInt8((color.b * 255).rounded())
-                    pixels[offset + 3] = UInt8((color.a * 255).rounded())
-                }
-            }
+            let pixels = WeatherColorScale.rampTextureRGBA8(width: width)
+            guard pixels.count == width * rows * 4 else { return nil }
             pixels.withUnsafeBytes { bytes in
                 if let address = bytes.baseAddress {
                     texture.replace(region: MTLRegionMake2D(0, 0, width, rows), mipmapLevel: 0,

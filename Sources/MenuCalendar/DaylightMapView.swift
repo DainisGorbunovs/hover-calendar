@@ -65,7 +65,7 @@ struct DaylightMapView: View {
               let cloud = bundle.url(forResource: "EarthClouds", withExtension: "jpg", subdirectory: "EarthTextures")
         else { return nil }
         // The day side shows Apple's own satellite imagery (style=7 tiles,
-        // stitched by tools/satellite/build-earth-satellite.py); the painted
+        // stitched by `just satellite` / `hover-tools satellite`); the painted
         // EarthDay stays as the fallback when the satellite map is missing.
         let day = bundle.url(forResource: "EarthSatellite", withExtension: "jpg", subdirectory: "EarthTextures")
             ?? bundle.url(forResource: "EarthDay", withExtension: "jpg", subdirectory: "EarthTextures")

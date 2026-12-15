@@ -1,15 +1,22 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # Render the globe and its weather overlays to PNGs, without needing a
 # WeatherKit entitlement. Pass an output directory, or take the default.
-set -eu
+set -euo pipefail
 
-project_dir=$(cd "$(dirname "$0")/.." && pwd)
+project_dir="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$project_dir"
 sources="$project_dir/Sources/MenuCalendar"
-output=${1:-"$project_dir/.build/globe-previews"}
+output="${1:-$project_dir/.build/globe-previews}"
 build_dir="$project_dir/.build"
+
+if [[ ! -f target/release/libhover_ffi.a || ! -f Sources/HoverCalendarKit/Generated/hover_ffi.swift ]]; then
+    ./scripts/build-app.sh >/dev/null
+fi
 
 mkdir -p "$build_dir"
 swiftc -O \
+    -I "$project_dir/Sources/hover_ffiFFI" \
+    "$project_dir/Sources/HoverCalendarKit/Generated/hover_ffi.swift" \
     "$sources/WeatherColorScale.swift" \
     "$sources/AppleWeatherField.swift" \
     "$sources/WeatherMapViewport.swift" \
@@ -22,6 +29,9 @@ swiftc -O \
     "$sources/GlobeCamera.swift" \
     "$sources/GlobeMetalView.swift" \
     "$project_dir/tools/render-globe.swift" \
+    "$project_dir/target/release/libhover_ffi.a" \
+    -framework Security \
+    -framework SystemConfiguration \
     -parse-as-library \
     -o "$build_dir/render-globe"
 

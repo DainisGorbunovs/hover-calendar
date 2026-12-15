@@ -2,11 +2,21 @@ import CoreLocation
 import Foundation
 import Security
 import WeatherKit
+#if canImport(HoverCalendarKit)
+import HoverCalendarKit
+#endif
 
 enum PrecipitationMode: Int, CaseIterable, Identifiable, Sendable {
     case oneHour, twelveHour
 
     var id: Int { rawValue }
+
+    var ffi: FfiPrecipitationMode {
+        switch self {
+        case .oneHour: .oneHour
+        case .twelveHour: .twelveHour
+        }
+    }
 
     var shortTitle: String {
         switch self {
@@ -27,6 +37,15 @@ enum GlobeLayer: Int, CaseIterable, Identifiable {
     case daylight, temperature, precipitation, wind
 
     var id: Int { rawValue }
+
+    var ffi: FfiGlobeLayer {
+        switch self {
+        case .daylight: .daylight
+        case .temperature: .temperature
+        case .precipitation: .precipitation
+        case .wind: .wind
+        }
+    }
 
     var symbol: String {
         switch self {
@@ -99,26 +118,12 @@ extension GlobeLayer {
     /// two keeps most of the ramp, rather than being crushed against one end by
     /// the cloudburst at the top of the scale.
     func encode(_ reading: Double) -> Double {
-        let range = domain
-        let span = range.upperBound - range.lowerBound
-        guard span > 0 else { return 0 }
-        switch self {
-        case .precipitation:
-            return log1p(max(0, reading)) / log1p(range.upperBound)
-        default:
-            return min(1, max(0, (reading - range.lowerBound) / span))
-        }
+        weatherLayerEncode(layer: ffi, reading: reading)
     }
 
     /// Turns a 0…1 position back into a reading, undoing `encode`.
     func value(at position: Double) -> Double {
-        let range = domain
-        switch self {
-        case .precipitation:
-            return expm1(position * log1p(range.upperBound))
-        default:
-            return range.lowerBound + position * (range.upperBound - range.lowerBound)
-        }
+        weatherLayerValueAt(layer: ffi, position: position)
     }
 }
 
@@ -135,63 +140,42 @@ struct WeatherRegion: Hashable, Sendable {
     static let mapZoom = 20.0
     let latitude: Double
     let longitude: Double
+    let latitudeSpan: Double
+    let longitudeSpan: Double
+    let north: Double
+    let west: Double
+    let zoom: Int
+
+    var ffi: FfiWeatherRegion {
+        FfiWeatherRegion(
+            latitude: latitude,
+            longitude: longitude,
+            latitudeSpan: latitudeSpan,
+            longitudeSpan: longitudeSpan,
+            north: north,
+            west: west,
+            zoom: Int32(zoom)
+        )
+    }
+
+    init(ffi: FfiWeatherRegion) {
+        latitude = ffi.latitude
+        longitude = ffi.longitude
+        latitudeSpan = ffi.latitudeSpan
+        longitudeSpan = ffi.longitudeSpan
+        north = ffi.north
+        west = ffi.west
+        zoom = Int(ffi.zoom)
+    }
 
     init(around city: WorldClockLocation) {
-        latitude = min(84, max(-84, (city.latitude * 4).rounded() / 4))
-        longitude = (city.longitude * 4).rounded() / 4
+        self.init(ffi: weatherRegionAroundCity(latitude: city.latitude, longitude: city.longitude))
     }
 
-    private var globeSpan: Double?
-    var latitudeSpan: Double { globeSpan ?? 10.1 }
-    var longitudeSpan: Double {
-        if globeSpan == nil {
-            return min(64, 1.25 * latitudeSpan / max(0.15, cos(latitude * .pi / 180)))
-        }
-        // Any footprint that reaches near either pole views meridians wrapping
-        // across the far side of the pole, so it needs all 360° of longitude;
-        // away from the poles, use the spherical-cap longitude extent around
-        // the region's snapped latitude so zoomed footprints stay tight.
-        let poleward = max(abs(north), abs(north - latitudeSpan))
-        if latitudeSpan >= 179.9 || poleward >= 84 { return 360 }
-        let radius = min(89.0, latitudeSpan * 0.65) * .pi / 180
-        let ratio = sin(radius) / max(1e-6, cos(abs(latitude) * .pi / 180))
-        if ratio >= 0.99 { return 360 }
-        return min(360, 2 * asin(ratio) * 180 / .pi + latitudeSpan / 8)
-    }
-
-    static let global = WeatherRegion(global: ())
-
-    private init(global: Void) {
-        globeSpan = 180
-        latitude = 0
-        longitude = 0
-    }
+    static let global = WeatherRegion(ffi: weatherRegionGlobal())
 
     init(camera: GlobeCamera) {
-        // Pad and snap the footprint in half-power-of-2 steps so small drags
-        // reuse the same forecast while high zoom stays tight enough to fetch
-        // crisp z=6…7 Doppler radar tiles.
-        let vertical = asin(min(1, 0.55 / (0.46 * camera.zoom))) * 180 / .pi
-        let corner = asin(min(1, 0.79 / (0.46 * camera.zoom))) * 180 / .pi
-        let polarWeight = min(1, abs((camera.latitude / 15).rounded() * 15) / 60)
-        let raw = max(4.0, 2 * (vertical + (corner - vertical) * polarWeight) * 1.15)
-        let span = min(180.0, pow(2, ceil(2 * log2(raw)) / 2))
-        globeSpan = span
-        let step = span / 8
-        latitude = min(90 - span / 2, max(-90 + span / 2, (camera.latitude / step).rounded() * step))
-        let lon = (camera.longitude / step).rounded() * step
-        longitude = atan2(sin(lon * .pi / 180), cos(lon * .pi / 180)) * 180 / .pi
-    }
-    var north: Double { latitude + latitudeSpan / 2 }
-    var west: Double { longitude - longitudeSpan / 2 }
-
-    /// The slippy zoom whose tiles cover the footprint, matching what
-    /// `weather-edge.apple.com/v1/configs` picks per layer
-    /// (`maps.zoomLevels`).
-    var zoom: Int {
-        let span = max(longitudeSpan, latitudeSpan)
-        guard span > 0, span < 360 else { return 0 }
-        return min(15, max(0, Int((log2(360 / span)).rounded(.down))))
+        self.init(ffi: weatherRegionFromCamera(camera: camera.ffi))
     }
 
     func coordinate(row: Int, column: Int) -> (latitude: Double, longitude: Double) {

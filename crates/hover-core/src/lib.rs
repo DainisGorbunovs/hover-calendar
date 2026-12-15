@@ -1,0 +1,10 @@
+//! Core Rust library for Hover Calendar (Menu Calendar).
+
+pub mod globe;
+pub mod holidays;
+pub mod solar;
+pub mod weather_endpoint;
+pub mod weather_forecast;
+pub mod weather_scale;
+pub mod weather_store;
+pub mod weather_tile;

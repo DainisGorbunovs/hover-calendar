@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(HoverCalendarKit)
+import HoverCalendarKit
+#endif
 
 enum HolidayRegion: String, CaseIterable, Identifiable {
     case unitedStates = "united-states"
@@ -36,6 +39,12 @@ struct HolidayDay: Hashable, Comparable {
     let month: Int
     let day: Int
 
+    init(year: Int, month: Int, day: Int) {
+        self.year = year
+        self.month = month
+        self.day = day
+    }
+
     init(_ date: Date, in calendar: Calendar) {
         let parts = calendar.dateComponents([.year, .month, .day], from: date)
         year = parts.year ?? 0
@@ -57,41 +66,14 @@ struct HolidayDay: Hashable, Comparable {
 }
 
 struct PublicHolidays {
-    private struct Schedule: Decodable {
-        let events: [Event]
-    }
-
-    private struct Event: Decodable {
-        let date: String
-        let title: String
-        let notes: String
-    }
-
-    private static let uk: [String: [HolidayDay: [String]]] = {
+    private static let ukJSON: Data? = {
         #if SWIFT_PACKAGE
         let bundle = Bundle.main.bundleURL.pathExtension == "app" ? Bundle.main : Bundle.module
         #else
         let bundle = Bundle.main
         #endif
-        guard let url = bundle.url(forResource: "UKBankHolidays", withExtension: "json"),
-              let data = try? Data(contentsOf: url),
-              let schedules = try? JSONDecoder().decode([String: Schedule].self, from: data) else { return [:] }
-        return schedules.mapValues { schedule in
-            var holidays: [HolidayDay: [String]] = [:]
-            for event in schedule.events {
-                guard let date = HolidayDay(iso: event.date) else { continue }
-                let label = event.notes.isEmpty || event.title.localizedCaseInsensitiveContains(event.notes)
-                    ? event.title : "\(event.title) (\(event.notes))"
-                holidays[date, default: []].append(label)
-            }
-            return holidays
-        }
-    }()
-
-    private static let utc: Calendar = {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .gmt
-        return calendar
+        guard let url = bundle.url(forResource: "UKBankHolidays", withExtension: "json") else { return nil }
+        return try? Data(contentsOf: url)
     }()
 
     let calendar: Calendar
@@ -104,64 +86,29 @@ struct PublicHolidays {
         calendar = local
 
         if region == .unitedStates {
-            // Include adjacent years for observed New Year's Day on December 31.
-            let years = Set(days.flatMap { day -> [Int] in
-                let year = local.component(.year, from: day)
-                return [year - 1, year, year + 1]
+            let years = Array(Set(days.map { Int32(local.component(.year, from: $0)) }))
+            let entries = usFederalHolidaysForYears(years: years)
+            dates = Dictionary(uniqueKeysWithValues: entries.map { entry in
+                (HolidayDay(year: Int(entry.day.year), month: Int(entry.day.month), day: Int(entry.day.day)), entry.names)
             })
-            dates = years.sorted().reduce(into: [:]) { result, year in
-                for (date, names) in Self.federalDates(in: year) {
-                    result[date, default: []].append(contentsOf: names)
-                }
-            }
             coveredYears = 1997...Int.max
+        } else if let data = Self.ukJSON,
+                  let schedule = parseUkBankHolidays(jsonBytes: data, regionId: region.rawValue) {
+            dates = Dictionary(uniqueKeysWithValues: schedule.entries.map { entry in
+                (HolidayDay(year: Int(entry.day.year), month: Int(entry.day.month), day: Int(entry.day.day)), entry.names)
+            })
+            if let first = schedule.minYear, let last = schedule.maxYear {
+                coveredYears = Int(first)...Int(last)
+            } else {
+                coveredYears = nil
+            }
         } else {
-            let records = Self.uk[region.rawValue] ?? [:]
-            dates = records
-            let years = records.keys.map(\.year)
-            coveredYears = years.min().flatMap { first in years.max().map { first...$0 } }
+            dates = [:]
+            coveredYears = nil
         }
     }
 
     func names(on date: Date) -> [String] {
         dates[HolidayDay(date, in: calendar)] ?? []
-    }
-
-    // Nationwide U.S. federal holiday rules for the ordinary Monday–Friday schedule.
-    private static func federalDates(in year: Int) -> [HolidayDay: [String]] {
-        guard year >= 1997 else { return [:] }
-        var holidays: [HolidayDay: [String]] = [:]
-
-        func add(_ name: String, on date: Date) {
-            holidays[HolidayDay(date, in: utc), default: []].append(name)
-        }
-
-        func fixed(_ name: String, month: Int, day: Int) {
-            guard let date = utc.date(from: DateComponents(year: year, month: month, day: day)) else { return }
-            add(name, on: date)
-            let weekday = utc.component(.weekday, from: date)
-            let adjustment = weekday == 7 ? -1 : weekday == 1 ? 1 : 0
-            if adjustment != 0, let observed = utc.date(byAdding: .day, value: adjustment, to: date) {
-                add("\(name) (observed)", on: observed)
-            }
-        }
-
-        func weekday(_ name: String, month: Int, weekday: Int = 2, ordinal: Int) {
-            let parts = DateComponents(year: year, month: month, weekday: weekday, weekdayOrdinal: ordinal)
-            if let date = utc.date(from: parts) { add(name, on: date) }
-        }
-
-        fixed("New Year’s Day", month: 1, day: 1)
-        weekday("Martin Luther King Jr. Day", month: 1, ordinal: 3)
-        weekday("Washington’s Birthday", month: 2, ordinal: 3)
-        weekday("Memorial Day", month: 5, ordinal: -1)
-        if year >= 2021 { fixed("Juneteenth National Independence Day", month: 6, day: 19) }
-        fixed("Independence Day", month: 7, day: 4)
-        weekday("Labor Day", month: 9, ordinal: 1)
-        weekday("Columbus Day", month: 10, ordinal: 2)
-        fixed("Veterans Day", month: 11, day: 11)
-        weekday("Thanksgiving Day", month: 11, weekday: 5, ordinal: 4)
-        fixed("Christmas Day", month: 12, day: 25)
-        return holidays
     }
 }

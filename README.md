@@ -14,7 +14,7 @@ Choose **US**, **E&W**, **SCO**, or **NI** in the calendar footer to change whic
 
 ## Build and run
 
-Use macOS 13 or later with Xcode or the Swift command-line tools.
+Use macOS 13 or later with Xcode or the Swift command-line tools, plus a Rust toolchain (`cargo`) for the UniFFI core (`crates/hover-core`, `crates/hover-ffi`) and asset tooling (`crates/hover-tools`).
 
 With `just` installed, run `just build` to build the app or `just run` to build and launch it. You can also use the build script directly.
 
@@ -37,7 +37,7 @@ Temperature freshness uses the HTTP response date because Weather refreshes tile
 
 **WeatherKit builds.** Set `WEATHERKIT_PROFILE` to a macOS provisioning profile for an explicit App ID with WeatherKit enabled, and `CODE_SIGN_IDENTITY` to its signing identity. Run `just run` to build and launch `.build/Menu Calendar Weather.app`. [Apple WeatherKit setup](https://developer.apple.com/help/account/services/weatherkit/)
 
-Temperature, precipitation forecast and radar colours come from Weather’s cached scale metadata. The wind colours use the thirteen WeatherMaps Beaufort stops across 0–70 m/s. Run `just colour-scales` to regenerate the Swift colour tables from this Mac’s cache. Run `python3 tools/make-weather-boundaries.py` to regenerate the bundled linework from Natural Earth 1:50m.
+Temperature, precipitation forecast and radar colours come from Weather’s cached scale metadata. The wind colours use the thirteen WeatherMaps Beaufort stops across 0–70 m/s. Run `just colour-scales` to inspect Weather’s cached scale metadata, `just boundaries` to regenerate the bundled Natural Earth 1:50m linework, and `just satellite` to rebuild the bundled satellite imagery texture via the native Rust `hover-tools` CLI.
 
 `just preview` runs the standalone Metal globe rendering checks and writes images under `.build/globe-previews`. The previews exercise the same Metal renderer used by the popup.
 

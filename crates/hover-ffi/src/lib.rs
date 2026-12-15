@@ -1,0 +1,816 @@
+//! UniFFI 0.32 bindings exposing `hover-core` to the SwiftUI/Metal macOS app.
+
+use hover_core::{
+    globe, holidays, solar, weather_endpoint, weather_forecast, weather_scale, weather_store,
+    weather_tile,
+};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+uniffi::setup_scaffolding!();
+
+#[derive(Debug, Clone, Copy, uniffi::Record)]
+pub struct FfiPoint2D {
+    pub x: f64,
+    pub y: f64,
+}
+
+#[derive(Debug, Clone, Copy, uniffi::Record)]
+pub struct FfiSize2D {
+    pub width: f64,
+    pub height: f64,
+}
+
+// ---------------------------------------------------------------------------
+// Solar astronomy
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, uniffi::Record)]
+pub struct FfiSolarPosition {
+    pub latitude: f64,
+    pub longitude: f64,
+}
+
+#[derive(Debug, Clone, Copy, uniffi::Record)]
+pub struct FfiDaylightInterval {
+    pub start_unix: f64,
+    pub end_unix: f64,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiSolarDay {
+    pub interval_start_unix: f64,
+    pub interval_end_unix: f64,
+    pub sunrise_unix: Option<f64>,
+    pub sunset_unix: Option<f64>,
+    pub daylight: Vec<FfiDaylightInterval>,
+}
+
+#[uniffi::export]
+pub fn solar_position_at(unix_secs: f64) -> FfiSolarPosition {
+    let p = solar::SolarPosition::at_unix(unix_secs);
+    FfiSolarPosition {
+        latitude: p.latitude,
+        longitude: p.longitude,
+    }
+}
+
+#[uniffi::export]
+pub fn solar_elevation(
+    sun: FfiSolarPosition,
+    observer_lat: f64,
+    observer_lon: f64,
+) -> f64 {
+    solar::SolarPosition {
+        latitude: sun.latitude,
+        longitude: sun.longitude,
+    }
+    .elevation(observer_lat, observer_lon)
+}
+
+#[uniffi::export]
+pub fn solar_day_compute(
+    interval_start_unix: f64,
+    interval_end_unix: f64,
+    latitude: f64,
+    longitude: f64,
+) -> FfiSolarDay {
+    let d = solar::SolarDay::compute(interval_start_unix, interval_end_unix, latitude, longitude);
+    FfiSolarDay {
+        interval_start_unix: d.interval_start_unix,
+        interval_end_unix: d.interval_end_unix,
+        sunrise_unix: d.sunrise_unix,
+        sunset_unix: d.sunset_unix,
+        daylight: d
+            .daylight
+            .into_iter()
+            .map(|iv| FfiDaylightInterval {
+                start_unix: iv.start_unix,
+                end_unix: iv.end_unix,
+            })
+            .collect(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public holidays
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, uniffi::Record)]
+pub struct FfiHolidayDay {
+    pub year: i32,
+    pub month: u32,
+    pub day: u32,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiHolidayEntry {
+    pub day: FfiHolidayDay,
+    pub names: Vec<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiUkSchedule {
+    pub entries: Vec<FfiHolidayEntry>,
+    pub min_year: Option<i32>,
+    pub max_year: Option<i32>,
+}
+
+#[uniffi::export]
+pub fn us_federal_holidays_for_years(years: Vec<i32>) -> Vec<FfiHolidayEntry> {
+    holidays::us_federal_holidays_for_years(&years)
+        .into_iter()
+        .map(|e| FfiHolidayEntry {
+            day: FfiHolidayDay {
+                year: e.day.year,
+                month: e.day.month,
+                day: e.day.day,
+            },
+            names: e.names,
+        })
+        .collect()
+}
+
+#[uniffi::export]
+pub fn parse_uk_bank_holidays(json_bytes: Vec<u8>, region_id: String) -> Option<FfiUkSchedule> {
+    let res = holidays::uk_bank_holidays(&json_bytes, &region_id).ok()?;
+    Some(FfiUkSchedule {
+        entries: res
+            .entries
+            .into_iter()
+            .map(|e| FfiHolidayEntry {
+                day: FfiHolidayDay {
+                    year: e.day.year,
+                    month: e.day.month,
+                    day: e.day.day,
+                },
+                names: e.names,
+            })
+            .collect(),
+        min_year: res.min_year,
+        max_year: res.max_year,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Globe camera, flight, weather region & tile IDs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, uniffi::Record)]
+pub struct FfiGlobeCamera {
+    pub latitude: f64,
+    pub longitude: f64,
+    pub zoom: f64,
+}
+
+impl From<globe::GlobeCamera> for FfiGlobeCamera {
+    fn from(c: globe::GlobeCamera) -> Self {
+        Self {
+            latitude: c.latitude,
+            longitude: c.longitude,
+            zoom: c.zoom,
+        }
+    }
+}
+
+impl From<FfiGlobeCamera> for globe::GlobeCamera {
+    fn from(c: FfiGlobeCamera) -> Self {
+        Self {
+            latitude: c.latitude,
+            longitude: c.longitude,
+            zoom: c.zoom,
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn globe_camera_overview(
+    sun: FfiSolarPosition,
+    home_lat: Option<f64>,
+    home_lon: Option<f64>,
+) -> FfiGlobeCamera {
+    let home = home_lat.zip(home_lon);
+    globe::GlobeCamera::overview(
+        solar::SolarPosition {
+            latitude: sun.latitude,
+            longitude: sun.longitude,
+        },
+        home,
+    )
+    .into()
+}
+
+#[uniffi::export]
+pub fn globe_camera_nearest_equivalent(
+    current: FfiGlobeCamera,
+    destination: FfiGlobeCamera,
+) -> FfiGlobeCamera {
+    globe::GlobeCamera::from(current)
+        .nearest_equivalent(destination.into())
+        .into()
+}
+
+#[uniffi::export]
+pub fn globe_camera_orbit(
+    camera: FfiGlobeCamera,
+    horizontal: f64,
+    vertical: f64,
+) -> FfiGlobeCamera {
+    globe::GlobeCamera::from(camera)
+        .orbit(horizontal, vertical)
+        .into()
+}
+
+#[uniffi::export]
+pub fn globe_camera_magnified(
+    camera: FfiGlobeCamera,
+    factor: f64,
+    point: Option<FfiPoint2D>,
+    size: FfiSize2D,
+    elastic: bool,
+    maximum_zoom: f64,
+) -> FfiGlobeCamera {
+    globe::GlobeCamera::from(camera)
+        .magnified(
+            factor,
+            point.map(|p| globe::Point2D { x: p.x, y: p.y }),
+            globe::Size2D {
+                width: size.width,
+                height: size.height,
+            },
+            elastic,
+            maximum_zoom,
+        )
+        .into()
+}
+
+#[uniffi::export]
+pub fn globe_camera_project(
+    camera: FfiGlobeCamera,
+    latitude: f64,
+    longitude: f64,
+    size: FfiSize2D,
+) -> Option<FfiPoint2D> {
+    globe::GlobeCamera::from(camera)
+        .project(
+            latitude,
+            longitude,
+            globe::Size2D {
+                width: size.width,
+                height: size.height,
+            },
+        )
+        .map(|p| FfiPoint2D { x: p.x, y: p.y })
+}
+
+#[derive(uniffi::Object)]
+pub struct FfiGlobeFlight {
+    inner: globe::GlobeFlight,
+}
+
+#[uniffi::export]
+impl FfiGlobeFlight {
+    #[uniffi::constructor]
+    pub fn new(departure: FfiGlobeCamera, arrival: FfiGlobeCamera) -> Self {
+        Self {
+            inner: globe::GlobeFlight::new(departure.into(), arrival.into()),
+        }
+    }
+
+    pub fn duration(&self) -> f64 {
+        self.inner.duration
+    }
+
+    pub fn frame(&self, elapsed: f64) -> FfiGlobeCamera {
+        self.inner.frame(elapsed).into()
+    }
+}
+
+#[derive(Debug, Clone, Copy, uniffi::Record)]
+pub struct FfiWeatherRegion {
+    pub latitude: f64,
+    pub longitude: f64,
+    pub latitude_span: f64,
+    pub longitude_span: f64,
+    pub north: f64,
+    pub west: f64,
+    pub zoom: i32,
+}
+
+impl From<globe::WeatherRegion> for FfiWeatherRegion {
+    fn from(r: globe::WeatherRegion) -> Self {
+        Self {
+            latitude: r.latitude,
+            longitude: r.longitude,
+            latitude_span: r.latitude_span,
+            longitude_span: r.longitude_span,
+            north: r.north(),
+            west: r.west(),
+            zoom: r.zoom(),
+        }
+    }
+}
+
+impl From<FfiWeatherRegion> for globe::WeatherRegion {
+    fn from(r: FfiWeatherRegion) -> Self {
+        Self {
+            latitude: r.latitude,
+            longitude: r.longitude,
+            latitude_span: r.latitude_span,
+            longitude_span: r.longitude_span,
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn weather_region_from_camera(camera: FfiGlobeCamera) -> FfiWeatherRegion {
+    globe::WeatherRegion::from_camera(camera.into()).into()
+}
+
+#[uniffi::export]
+pub fn weather_region_around_city(latitude: f64, longitude: f64) -> FfiWeatherRegion {
+    globe::WeatherRegion::around_city(latitude, longitude).into()
+}
+
+#[uniffi::export]
+pub fn weather_region_global() -> FfiWeatherRegion {
+    globe::WeatherRegion::global().into()
+}
+
+#[derive(Debug, Clone, Copy, uniffi::Record)]
+pub struct FfiWeatherTileId {
+    pub x: i32,
+    pub y: i32,
+    pub zoom: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiGlobeLayer {
+    Daylight,
+    Temperature,
+    Precipitation,
+    Wind,
+}
+
+impl From<FfiGlobeLayer> for weather_scale::GlobeLayer {
+    fn from(l: FfiGlobeLayer) -> Self {
+        match l {
+            FfiGlobeLayer::Daylight => Self::Daylight,
+            FfiGlobeLayer::Temperature => Self::Temperature,
+            FfiGlobeLayer::Precipitation => Self::Precipitation,
+            FfiGlobeLayer::Wind => Self::Wind,
+        }
+    }
+}
+
+impl From<weather_scale::GlobeLayer> for FfiGlobeLayer {
+    fn from(l: weather_scale::GlobeLayer) -> Self {
+        match l {
+            weather_scale::GlobeLayer::Daylight => Self::Daylight,
+            weather_scale::GlobeLayer::Temperature => Self::Temperature,
+            weather_scale::GlobeLayer::Precipitation => Self::Precipitation,
+            weather_scale::GlobeLayer::Wind => Self::Wind,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiPrecipitationMode {
+    OneHour,
+    TwelveHour,
+}
+
+impl From<FfiPrecipitationMode> for weather_scale::PrecipitationMode {
+    fn from(m: FfiPrecipitationMode) -> Self {
+        match m {
+            FfiPrecipitationMode::OneHour => Self::OneHour,
+            FfiPrecipitationMode::TwelveHour => Self::TwelveHour,
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn weather_live_tile_cells(region: FfiWeatherRegion, zoom: i32) -> Vec<FfiWeatherTileId> {
+    globe::live_tile_cells(region.into(), zoom)
+        .into_iter()
+        .map(|c| FfiWeatherTileId {
+            x: c.x,
+            y: c.y,
+            zoom: c.zoom,
+        })
+        .collect()
+}
+
+#[uniffi::export]
+pub fn weather_live_tile_zoom(
+    region: FfiWeatherRegion,
+    layer: FfiGlobeLayer,
+    radar: bool,
+) -> i32 {
+    globe::live_tile_zoom(region.into(), layer.into(), radar)
+}
+
+// ---------------------------------------------------------------------------
+// Weather color scales & layer encoding
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, uniffi::Record)]
+pub struct FfiColorStop {
+    pub value: f64,
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+#[derive(Debug, Clone, Copy, uniffi::Record)]
+pub struct FfiRgbaColor {
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+    pub a: f64,
+}
+
+fn map_stops(stops: &[weather_scale::ColorStop]) -> Vec<FfiColorStop> {
+    stops
+        .iter()
+        .map(|s| FfiColorStop {
+            value: s.value,
+            r: s.r,
+            g: s.g,
+            b: s.b,
+            a: s.a,
+        })
+        .collect()
+}
+
+#[uniffi::export]
+pub fn weather_color_stops(layer: FfiGlobeLayer, radar: bool) -> Vec<FfiColorStop> {
+    if radar && layer == FfiGlobeLayer::Precipitation {
+        return map_stops(weather_scale::PRECIPITATION_RADAR_STOPS);
+    }
+    match weather_scale::GlobeLayer::from(layer).color_stops() {
+        Some(stops) => map_stops(stops),
+        None => Vec::new(),
+    }
+}
+
+#[uniffi::export]
+pub fn weather_sample_color(stops: Vec<FfiColorStop>, value: f64) -> FfiRgbaColor {
+    let core: Vec<weather_scale::ColorStop> = stops
+        .into_iter()
+        .map(|s| weather_scale::ColorStop {
+            value: s.value,
+            r: s.r,
+            g: s.g,
+            b: s.b,
+            a: s.a,
+        })
+        .collect();
+    let c = weather_scale::sample_color(&core, value);
+    FfiRgbaColor {
+        r: c.r,
+        g: c.g,
+        b: c.b,
+        a: c.a,
+    }
+}
+
+#[uniffi::export]
+pub fn weather_layer_encode(layer: FfiGlobeLayer, reading: f64) -> f64 {
+    weather_scale::GlobeLayer::from(layer).encode(reading)
+}
+
+#[uniffi::export]
+pub fn weather_layer_value_at(layer: FfiGlobeLayer, position: f64) -> f64 {
+    weather_scale::GlobeLayer::from(layer).value_at(position)
+}
+
+#[uniffi::export]
+pub fn weather_build_color_ramp_rgba8(width: u32) -> Vec<u8> {
+    weather_scale::build_color_ramp_texture_rgba8(width as usize)
+}
+
+// ---------------------------------------------------------------------------
+// HHMAC signing & endpoint URLs
+// ---------------------------------------------------------------------------
+
+#[uniffi::export]
+pub fn weather_snap_hour_iso(unix_secs: i64) -> String {
+    weather_endpoint::snap_hour_iso(unix_secs)
+}
+
+#[uniffi::export]
+pub fn weather_snap_ten_minute_iso(unix_secs: i64) -> String {
+    weather_endpoint::snap_ten_minute_iso(unix_secs)
+}
+
+#[uniffi::export]
+pub fn weather_hhmac_date_stamp(unix_secs: i64) -> String {
+    weather_endpoint::hhmac_date_stamp(unix_secs)
+}
+
+#[uniffi::export]
+pub fn weather_hhmac_canonical_message(
+    method: String,
+    url: String,
+    date_stamp: String,
+    key_slot: String,
+) -> String {
+    weather_endpoint::hhmac_canonical_message(&method, &url, &date_stamp, &key_slot)
+}
+
+#[uniffi::export]
+pub fn weather_hhmac_signature(
+    method: String,
+    url: String,
+    unix_secs: i64,
+    key_slot: String,
+) -> String {
+    weather_endpoint::hhmac_signature(&method, &url, unix_secs, &key_slot)
+}
+
+#[uniffi::export]
+pub fn weather_hhmac_authorization_header(url: String, unix_secs: i64) -> String {
+    weather_endpoint::hhmac_authorization_header(&url, unix_secs)
+}
+
+// ---------------------------------------------------------------------------
+// Local Apple Weather SQLite store
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, uniffi::Record)]
+pub struct FfiStoreHour {
+    pub unix_secs: f64,
+    pub temperature: f64,
+    pub precipitation: f64,
+    pub wind_speed: f64,
+    pub wind_direction: f64,
+}
+
+#[derive(Debug, Clone, Copy, uniffi::Record)]
+pub struct FfiDailyRange {
+    pub low: f64,
+    pub high: f64,
+}
+
+#[uniffi::export]
+pub fn weather_store_hours(
+    db_path: Option<String>,
+    latitude: f64,
+    longitude: f64,
+    from_unix: f64,
+) -> Option<Vec<FfiStoreHour>> {
+    let path = db_path.map(PathBuf::from);
+    let hours = weather_store::store_hours(path.as_deref(), latitude, longitude, from_unix)?;
+    Some(
+        hours
+            .into_iter()
+            .map(|h| FfiStoreHour {
+                unix_secs: h.unix_secs,
+                temperature: h.temperature,
+                precipitation: h.precipitation,
+                wind_speed: h.wind_speed,
+                wind_direction: h.wind_direction,
+            })
+            .collect(),
+    )
+}
+
+#[uniffi::export]
+pub fn weather_store_daily_range(
+    db_path: Option<String>,
+    latitude: f64,
+    longitude: f64,
+    day_start_unix: f64,
+    day_end_unix: f64,
+) -> Option<FfiDailyRange> {
+    let path = db_path.map(PathBuf::from);
+    let r = weather_store::store_daily_range(
+        path.as_deref(),
+        latitude,
+        longitude,
+        day_start_unix,
+        day_end_unix,
+    )?;
+    Some(FfiDailyRange {
+        low: r.low,
+        high: r.high,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Weather tile assembly & live weather client
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiTileDataEntry {
+    pub cell: FfiWeatherTileId,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiAssembledBackdrop {
+    pub identity: String,
+    pub width: u32,
+    pub height: u32,
+    /// Little-endian interleaved `SIMD2<UInt16>` (`rg16Unorm`) bytes.
+    pub pixels_rg16_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiAssembledTileField {
+    pub layer: FfiGlobeLayer,
+    pub region: FfiWeatherRegion,
+    pub date_unix: f64,
+    pub width: u32,
+    pub height: u32,
+    /// Little-endian interleaved `SIMD2<UInt16>` (`rg16Unorm`) bytes.
+    pub pixels_rg16_bytes: Vec<u8>,
+    /// Little-endian interleaved `SIMD2<Float>` bytes (empty unless `layer == Wind`).
+    pub wind_vectors_xy_bytes: Vec<u8>,
+    pub reading: Option<String>,
+    pub radar: bool,
+    pub backdrop: Option<FfiAssembledBackdrop>,
+}
+
+fn u16_slice_to_le_bytes(slice: &[u16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(slice.len() * 2);
+    for &v in slice {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn f32_slice_to_le_bytes(slice: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(slice.len() * 4);
+    for &v in slice {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn map_backdrop(b: weather_tile::AssembledBackdrop) -> FfiAssembledBackdrop {
+    FfiAssembledBackdrop {
+        identity: b.identity,
+        width: b.width,
+        height: b.height,
+        pixels_rg16_bytes: u16_slice_to_le_bytes(&b.pixels_rg16),
+    }
+}
+
+fn map_field(f: weather_tile::AssembledTileField) -> FfiAssembledTileField {
+    FfiAssembledTileField {
+        layer: f.layer.into(),
+        region: f.region.into(),
+        date_unix: f.date_unix,
+        width: f.width,
+        height: f.height,
+        pixels_rg16_bytes: u16_slice_to_le_bytes(&f.pixels_rg16),
+        wind_vectors_xy_bytes: f32_slice_to_le_bytes(&f.wind_vectors_xy),
+        reading: f.reading,
+        radar: f.radar,
+        backdrop: f.backdrop.map(map_backdrop),
+    }
+}
+
+#[uniffi::export]
+pub fn weather_extract_tile_png(data: Vec<u8>) -> Option<Vec<u8>> {
+    weather_tile::extract_tile_png(&data).map(|s| s.to_vec())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[uniffi::export]
+pub fn weather_assemble_live_field(
+    layer: FfiGlobeLayer,
+    region: FfiWeatherRegion,
+    city_lat: f64,
+    city_lon: f64,
+    zoom: i32,
+    tiles: Vec<FfiTileDataEntry>,
+    radar: bool,
+    backdrop_tiles: Option<Vec<FfiTileDataEntry>>,
+    backdrop_zoom: i32,
+    backdrop: Option<FfiAssembledBackdrop>,
+    date_unix: f64,
+    day_start_unix: Option<f64>,
+    day_end_unix: Option<f64>,
+) -> Option<FfiAssembledTileField> {
+    let to_map = |entries: Vec<FfiTileDataEntry>| -> HashMap<globe::WeatherTileId, Vec<u8>> {
+        entries
+            .into_iter()
+            .map(|e| {
+                (
+                    globe::WeatherTileId {
+                        x: e.cell.x,
+                        y: e.cell.y,
+                        zoom: e.cell.zoom,
+                    },
+                    e.data,
+                )
+            })
+            .collect()
+    };
+    let tile_map = to_map(tiles);
+    let backdrop_map = backdrop_tiles.map(to_map);
+    let core_backdrop = backdrop.map(|b| {
+        let pixels_rg16 = b
+            .pixels_rg16_bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        weather_tile::AssembledBackdrop {
+            identity: b.identity,
+            width: b.width,
+            height: b.height,
+            pixels_rg16,
+        }
+    });
+    let field = weather_tile::assemble_live_field(
+        layer.into(),
+        region.into(),
+        city_lat,
+        city_lon,
+        zoom,
+        &tile_map,
+        radar,
+        backdrop_map.as_ref(),
+        backdrop_zoom,
+        core_backdrop,
+        date_unix,
+        day_start_unix.zip(day_end_unix),
+        None,
+    )?;
+    Some(map_field(field))
+}
+
+#[uniffi::export]
+pub fn weather_assemble_global_backdrop(
+    layer: FfiGlobeLayer,
+    radar: bool,
+    zoom: i32,
+    tiles: Vec<FfiTileDataEntry>,
+) -> Option<FfiAssembledBackdrop> {
+    let tile_map: HashMap<globe::WeatherTileId, Vec<u8>> = tiles
+        .into_iter()
+        .map(|e| {
+            (
+                globe::WeatherTileId {
+                    x: e.cell.x,
+                    y: e.cell.y,
+                    zoom: e.cell.zoom,
+                },
+                e.data,
+            )
+        })
+        .collect();
+    weather_tile::assemble_global_backdrop(layer.into(), radar, zoom, &tile_map).map(map_backdrop)
+}
+
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum HoverFfiError {
+    #[error("{message}")]
+    Init { message: String },
+}
+
+#[derive(uniffi::Object)]
+pub struct FfiLiveWeatherClient {
+    inner: weather_forecast::LiveWeatherClient,
+}
+
+#[uniffi::export]
+impl FfiLiveWeatherClient {
+    #[uniffi::constructor]
+    pub fn new() -> Result<Self, HoverFfiError> {
+        let inner = weather_forecast::LiveWeatherClient::new()
+            .map_err(|message| HoverFfiError::Init { message })?;
+        Ok(Self { inner })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn fetch_live_field(
+        &self,
+        layer: FfiGlobeLayer,
+        mode: FfiPrecipitationMode,
+        region: FfiWeatherRegion,
+        city_lat: f64,
+        city_lon: f64,
+        country_code: String,
+        now_unix: f64,
+        day_start_unix: Option<f64>,
+        day_end_unix: Option<f64>,
+    ) -> Option<FfiAssembledTileField> {
+        self.inner
+            .fetch_live_field(
+                layer.into(),
+                mode.into(),
+                region.into(),
+                city_lat,
+                city_lon,
+                &country_code,
+                now_unix,
+                day_start_unix.zip(day_end_unix),
+            )
+            .map(map_field)
+    }
+}

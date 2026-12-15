@@ -1,4 +1,10 @@
-# Build and sign the macOS app bundle.
+# Run all Rust and Swift unit tests.
+test:
+    MACOSX_DEPLOYMENT_TARGET=13.0 cargo test --workspace
+    ./scripts/build-app.sh >/dev/null
+    swift test
+
+# Build and sign the macOS app bundle (Rust core + UniFFI + SwiftUI shell).
 build:
     ./scripts/build-app.sh
 
@@ -10,6 +16,14 @@ run: build
 preview output="":
     ./tools/render-globe.sh {{output}}
 
-# Rewrite the colour scales from Apple Weather's cached overlay metadata.
+# Fetch Apple Maps satellite tiles and rebuild EarthSatellite.jpg in Rust.
+satellite zoom="5":
+    cargo run --release -p hover-tools -- satellite --zoom {{zoom}}
+
+# Rebuild bundled Natural Earth boundaries & place labels in Rust.
+boundaries:
+    cargo run --release -p hover-tools -- boundaries
+
+# Inspect Apple Weather's cached overlay colour scales in Rust.
 colour-scales:
-    ./tools/extract-weather-color-scales.py
+    cargo run --release -p hover-tools -- colour-scales --list
