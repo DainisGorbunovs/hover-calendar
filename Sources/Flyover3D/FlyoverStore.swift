@@ -176,10 +176,14 @@ final class FlyoverStore: ObservableObject {
     }
     var freeCameraRevision: UInt64 = 0
 
-    // Continuous Street-to-Sky Free-Fly & Native Metal 3D Gaussian Splatting state
+    // Continuous Street-to-Sky Free-Fly, Instant 4K MCP4 Projective Street World & Optional 3DGS
     @Published var freeFlyMode: Bool = false
+    @Published var showStreetMesh: Bool = true
+    @Published var loadedStreetMeshCount: Int = 0
+    @Published var isStreamingStreetMesh: Bool = false
+    @Published var streetMeshSurveyDate: String?
     @Published var showSplatPanel: Bool = false
-    @Published var showGaussianSplat: Bool = true
+    @Published var showGaussianSplat: Bool = false
     @Published var splatStandaloneMode: Bool = false
     @Published var splatBlendAlpha: Float = 1.0
     @Published var splatSplitEnabled: Bool = false
@@ -226,6 +230,9 @@ final class FlyoverStore: ObservableObject {
     private var loadGeneration: UInt64 = 0
     private var loadTask: Task<Void, Never>?
     private var streetTask: Task<Void, Never>?
+    private var streetMeshStreamTask: Task<Void, Never>?
+    private var inFlightStreetMeshIds: Set<UInt64> = []
+    private var pendingStreetEyeSnapStopId: UInt64?
     private var splatBakeTask: Task<Void, Never>?
     private var splatCancelFlag = OSAllocatedUnfairLock(initialState: false)
 
@@ -281,6 +288,7 @@ final class FlyoverStore: ObservableObject {
         exitStreetView()
         clearLocalizationOverlay()
         clearGaussianSplat()
+        clearStreetMeshState()
         locationTitle = preset.title
         detailZoom = preset.defaultZoom
         gridRadius = preset.defaultRadius
@@ -296,6 +304,7 @@ final class FlyoverStore: ObservableObject {
         exitStreetView()
         clearLocalizationOverlay()
         clearGaussianSplat()
+        clearStreetMeshState()
         let label = title ?? String(format: "%.4f°, %.4f°", lat, lon)
         locationTitle = label
         cameraTargetEnu = SIMD3<Float>(0, 0, 50)
@@ -436,10 +445,12 @@ final class FlyoverStore: ObservableObject {
         )
         freeFlyMode = true
         freeCameraPose = startPose
-        showTransientNotice("Free-Fly ON · WASD/Arrows move · E/Space rise · Q/C descend · Scroll glide · F/Esc exit")
+        startStreetMeshStreamer()
+        showTransientNotice("4K Street ↔ Sky Free-Fly ON · WASD move · E/Space ↑ · Q/C ↓ · Drag look · F/Esc exit")
     }
 
     func exitFreeFlyMode() {
+        stopStreetMeshStreamer()
         guard freeFlyMode else { return }
         if let cur = renderer?.freeCameraPose {
             // Smoothly hand off back to orbit camera looking ahead of where you flew
@@ -458,28 +469,179 @@ final class FlyoverStore: ObservableObject {
         freeCameraPose = nil
     }
 
+    func flyToStreetNode(_ node: StreetCaptureNode) {
+        pendingStreetEyeSnapStopId = node.stop.imdataId
+        streetMeshSurveyDate = String(node.stop.capturedIso.prefix(10))
+        let p = FreeCameraPose.fromYawPitchRoll(
+            eye: node.positionEnu - SIMD3<Float>(0, 0, 2.6),
+            yawDeg: Float(node.stop.headingDeg),
+            pitchDeg: 5.0,
+            fovYDeg: 62.0
+        )
+        enterFreeFlyMode(pose: p)
+    }
+
     func flyToStreetLevel() {
-        if let sp = splatSampleStreetPose {
-            enterFreeFlyMode(pose: sp)
-            return
-        }
         if let nearest = streetNodes.min(by: {
             hypot($0.positionEnu.x - cameraTargetEnu.x, $0.positionEnu.y - cameraTargetEnu.y)
                 < hypot($1.positionEnu.x - cameraTargetEnu.x, $1.positionEnu.y - cameraTargetEnu.y)
         }) {
-            let p = FreeCameraPose.fromYawPitchRoll(
-                eye: nearest.positionEnu - SIMD3<Float>(0, 0, 2.5),
-                yawDeg: Float(nearest.stop.headingDeg),
-                pitchDeg: 6.0,
-                fovYDeg: 62.0
-            )
-            enterFreeFlyMode(pose: p)
+            flyToStreetNode(nearest)
+        } else if let sp = splatSampleStreetPose {
+            enterFreeFlyMode(pose: sp)
         } else {
             let p = FreeCameraPose.fromYawPitchRoll(
                 eye: SIMD3<Float>(0, 0, elevationSpanMeters.0 + 6.0),
                 yawDeg: cameraYawDeg, pitchDeg: 5.0, fovYDeg: 62.0
             )
             enterFreeFlyMode(pose: p)
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Instant 4K Multi-View Projective MCP4 Street Mesh Streamer (Apple Maps Style)
+    // -----------------------------------------------------------------------
+
+    func clearStreetMeshState() {
+        stopStreetMeshStreamer()
+        inFlightStreetMeshIds.removeAll()
+        pendingStreetEyeSnapStopId = nil
+        streetMeshSurveyDate = nil
+        loadedStreetMeshCount = 0
+        isStreamingStreetMesh = false
+        renderer?.clearStreetMeshStops()
+    }
+
+    func startStreetMeshStreamer() {
+        guard streetMeshStreamTask == nil else { return }
+        let gen = loadGeneration
+        streetMeshStreamTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.loadGeneration == gen else { break }
+                if self.showStreetMesh && self.freeFlyMode && self.activeStreetPano == nil {
+                    self.scheduleNearbyStreetMeshLoads(gen: gen)
+                }
+                try? await Task.sleep(nanoseconds: 350_000_000)
+            }
+        }
+    }
+
+    func stopStreetMeshStreamer() {
+        streetMeshStreamTask?.cancel()
+        streetMeshStreamTask = nil
+        isStreamingStreetMesh = false
+    }
+
+    private func scheduleNearbyStreetMeshLoads(gen: UInt64) {
+        guard let muninClient, let renderer, !streetNodes.isEmpty else { return }
+        let pose = renderer.currentEffectiveCameraPose()
+
+        // Only stream street meshes when camera is within 75 m vertically of the street corridor
+        let nearby = streetNodes
+            .map { (node: $0, horiz: hypot($0.positionEnu.x - pose.eye.x, $0.positionEnu.y - pose.eye.y)) }
+            .filter { $0.horiz <= 85.0 }
+        guard !nearby.isEmpty else { return }
+
+        if let closest = nearby.min(by: { $0.horiz < $1.horiz }) {
+            let altAboveRoad = pose.eye.z - closest.node.positionEnu.z
+            if altAboveRoad > 72.0 { return }
+        }
+
+        // Choose ONE temporally consistent survey date (newest pass with >= 4 stops, or keep active pass)
+        var byDate: [String: [(node: StreetCaptureNode, horiz: Float)]] = [:]
+        for item in nearby {
+            let day = String(item.node.stop.capturedIso.prefix(10))
+            byDate[day, default: []].append(item)
+        }
+        let targetDate: String
+        if let curDate = streetMeshSurveyDate, (byDate[curDate]?.count ?? 0) >= 2 {
+            targetDate = curDate
+        } else if let richNewest = byDate.keys.sorted(by: >).first(where: { (byDate[$0]?.count ?? 0) >= 4 }) {
+            targetDate = richNewest
+        } else if let richest = byDate.max(by: { $0.value.count < $1.value.count })?.key {
+            targetDate = richest
+        } else {
+            return
+        }
+        streetMeshSurveyDate = targetDate
+
+        // Pick up to 6 closest well-spaced stops (>= 4.5 m apart) from that survey pass
+        let ranked = (byDate[targetDate] ?? []).sorted { $0.horiz < $1.horiz }
+        var desired: [(stop: FfiMuninStop, targetLod: UInt32)] = []
+        var pickedPos: [SIMD2<Float>] = []
+        for item in ranked {
+            let p2 = SIMD2<Float>(item.node.positionEnu.x, item.node.positionEnu.y)
+            if !pickedPos.isEmpty && !pickedPos.allSatisfy({ length($0 - p2) >= 4.5 }) {
+                continue
+            }
+            pickedPos.append(p2)
+            // Closest 4 stops upgrade to full 4K native LOD 2 (2208x1872); outer 2 stay fast LOD 3 (1104x936)
+            let wantLod: UInt32 = desired.count < 4
+                ? min(item.node.stop.maxLod, max(item.node.stop.minLod, 2))
+                : min(item.node.stop.maxLod, max(item.node.stop.minLod, 3))
+            desired.append((item.node.stop, wantLod))
+            if desired.count >= 6 { break }
+        }
+
+        let lat = anchorLat
+        let lon = anchorLon
+        let alt = anchorAltWgs84
+
+        // Launch up to 3 concurrent background fetches (fast LOD 3 preview first, then 4K LOD 2 upgrade!)
+        for item in desired {
+            if inFlightStreetMeshIds.count >= 3 { break }
+            let stop = item.stop
+            let loadedLod = renderer.loadedStreetMeshLod(for: stop.imdataId)
+            // Note: smaller LOD number = higher resolution (LOD 2 = 2208x1872, LOD 3 = 1104x936)
+            if let cur = loadedLod, cur <= item.targetLod { continue }
+            if inFlightStreetMeshIds.contains(stop.imdataId) { continue }
+
+            // Fetch fast LOD 3 first if stop isn't loaded yet, then upgrade to LOD 2 on next cycle!
+            let fetchLod: UInt32 = (loadedLod == nil)
+                ? min(stop.maxLod, max(stop.minLod, 3))
+                : item.targetLod
+
+            inFlightStreetMeshIds.insert(stop.imdataId)
+            isStreamingStreetMesh = true
+
+            Task { [weak self] in
+                let result = await Task.detached(priority: .userInitiated) {
+                    try? muninClient.fetchPanoProjectiveMesh(
+                        imdataId: stop.imdataId,
+                        buildId: stop.buildId,
+                        tileZ: stop.tileZ,
+                        tileX: stop.tileX,
+                        tileY: stop.tileY,
+                        lod: fetchLod,
+                        anchorLat: lat,
+                        anchorLon: lon,
+                        anchorAltM: alt,
+                        maxDistM: 60.0
+                    )
+                }.value
+
+                guard let self else { return }
+                self.inFlightStreetMeshIds.remove(stop.imdataId)
+                self.isStreamingStreetMesh = !self.inFlightStreetMeshIds.isEmpty
+                guard self.loadGeneration == gen, let mesh = result, let r = self.renderer else { return }
+
+                let curEye = r.currentEffectiveCameraPose().eye
+                r.upsertStreetMeshStop(stop: stop, mesh: mesh, lod: fetchLod, cameraEye: curEye)
+                self.loadedStreetMeshCount = r.currentStreetMeshStopCount
+
+                // Snap eye height to exact MCP4 la_data altitude on initial drop-to-street
+                if self.pendingStreetEyeSnapStopId == stop.imdataId,
+                   self.freeFlyMode,
+                   var livePose = r.freeCameraPose {
+                    self.pendingStreetEyeSnapStopId = nil
+                    let exactEye = SIMD3<Float>(mesh.eyeEnu.east, mesh.eyeEnu.north, mesh.eyeEnu.up)
+                    if hypot(livePose.eye.x - exactEye.x, livePose.eye.y - exactEye.y) < 8.0 {
+                        livePose.eye = exactEye
+                        r.freeCameraPose = livePose
+                        self.freeCameraPose = livePose
+                    }
+                }
+            }
         }
     }
 
@@ -531,7 +693,8 @@ final class FlyoverStore: ObservableObject {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory())
         let dir = caches.appendingPathComponent("HoverCalendar/splats", isDirectory: true)
-        let key = String(format: "splat_%.4f_%.4f.ply", anchorLat, anchorLon)
+        // v2 = street-corridor-only, SH0, MCP4 depth + sky-alpha supervised splats (never clobbers aerial Flyover!)
+        let key = String(format: "splat_v2_%.4f_%.4f.ply", anchorLat, anchorLon)
         return dir.appendingPathComponent(key)
     }
 
@@ -540,15 +703,16 @@ final class FlyoverStore: ObservableObject {
         let url = cachedSplatURL()
         guard FileManager.default.fileExists(atPath: url.path) else { return }
         if let meta = try? engine.loadPLY(from: url) {
-            // Re-align only if anchor matches closely (<20 m)
+            // Re-align only if anchor matches closely (<25 m)
             let dist = muninHaversineMeters(lat1: anchorLat, lon1: anchorLon, lat2: meta.anchorLat, lon2: meta.anchorLon)
             if dist < 25.0 && abs(anchorAltWgs84 - meta.anchorAltWgs84) < 5.0 {
                 splatGaussianCount = engine.gaussianCount
                 splatPsnrDb = meta.finalPsnrDb
                 splatLoadedFromCache = true
-                showGaussianSplat = true
+                // Keep 3DGS opt-in on launch so bird's-eye Flyover & instant 4K Street Mesh stay pristine!
+                showGaussianSplat = false
                 splatStatus = String(
-                    format: "Loaded cached 3DGS (%.1f dB · %@ Gaussians)",
+                    format: "Cached street 3DGS ready (%.1f dB · %@ Gaussians — press G to view)",
                     meta.finalPsnrDb, engine.gaussianCount.formatted()
                 )
             } else {
@@ -584,22 +748,22 @@ final class FlyoverStore: ObservableObject {
 
         var cfg = GSBakeConfig()
         if highQuality {
-            cfg.streetRadiusM = 110.0
-            cfg.stopSpacingM = 6.0
-            cfg.maxStops = 24
-            cfg.trainWidth = 768
-            cfg.trainHeight = 512
-            cfg.totalIters = 4500
-            cfg.maxGaussians = 620_000
+            cfg.streetRadiusM = 85.0
+            cfg.stopSpacingM = 5.5
+            cfg.maxStops = 20
+            cfg.trainWidth = 896
+            cfg.trainHeight = 576
+            cfg.totalIters = 4000
+            cfg.maxGaussians = 500_000
             cfg.preferredLod = 2
         } else {
-            cfg.streetRadiusM = 95.0
-            cfg.stopSpacingM = 6.5
-            cfg.maxStops = 18
-            cfg.trainWidth = 640
-            cfg.trainHeight = 448
-            cfg.totalIters = 3200
-            cfg.maxGaussians = 450_000
+            cfg.streetRadiusM = 75.0
+            cfg.stopSpacingM = 6.0
+            cfg.maxStops = 16
+            cfg.trainWidth = 768
+            cfg.trainHeight = 512
+            cfg.totalIters = 2800
+            cfg.maxGaussians = 380_000
             cfg.preferredLod = 2
         }
 

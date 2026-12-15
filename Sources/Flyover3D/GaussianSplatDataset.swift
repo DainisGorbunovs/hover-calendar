@@ -235,6 +235,20 @@ final class GaussianSplatBaker {
                     }
                 }
 
+                // Upload stop's cleaned MCP4 triangle mesh for exact per-pixel depth & open-sky supervision!
+                var stopDepthMeshes: [(pos: MTLBuffer, idx: MTLBuffer, indexCount: Int, eye: SIMD3<Float>)] = []
+                if bundle.meshVertexCount > 0, bundle.meshTriangleCount > 0,
+                   let pBuf = bundle.meshPositionsEnuBytes.withUnsafeBytes({ raw -> MTLBuffer? in
+                       guard let base = raw.baseAddress, !bundle.meshPositionsEnuBytes.isEmpty else { return nil }
+                       return engine.device.makeBuffer(bytes: base, length: bundle.meshPositionsEnuBytes.count, options: .storageModeShared)
+                   }),
+                   let iBuf = bundle.meshIndicesBytes.withUnsafeBytes({ raw -> MTLBuffer? in
+                       guard let base = raw.baseAddress, !bundle.meshIndicesBytes.isEmpty else { return nil }
+                       return engine.device.makeBuffer(bytes: base, length: bundle.meshIndicesBytes.count, options: .storageModeShared)
+                   }) {
+                    stopDepthMeshes.append((pBuf, iBuf, Int(bundle.meshTriangleCount) * 3, eye))
+                }
+
                 // Upload stop's 6 faces to Metal temporarily to render 6 undistorted pinhole views!
                 var textures = [MTLTexture?](repeating: nil, count: 6)
                 for f in bundle.faces where Int(f.face) < 6 {
@@ -269,29 +283,19 @@ final class GaussianSplatBaker {
                         pano: pano, pose: pose, width: w, height: h
                     ) else { continue }
 
-                    // Build float4 GPU target buffer with car-roof masking (world ray pitch < -34°)
-                    // and accumulate Look Around sky rays into panoramic sky dome!
+                    // Rasterize exact MCP4 metric depth map for this training pinhole camera (< 0.2 ms!)
+                    let mcp4Depth = renderer.renderMcp4DepthMap(
+                        meshes: stopDepthMeshes, pose: pose, width: w, height: h
+                    )
+
                     let fovYRad = pose.fovYDeg * .pi / 180.0
                     let fy = Float(h) / (2.0 * tan(fovYRad * 0.5))
                     let fx = fy
                     let cx = Float(w) * 0.5
                     let cy = Float(h) * 0.5
 
-                    // Sample sky mask from Flyover G-buffer on upward views to fit exact Look Around sky dome
-                    var flyoverSkyMask: [Bool]? = nil
-                    if spec.pitch > 25.0 && idx % 3 == 0,
-                       let gb = renderer.renderGBuffer(pose: pose, width: w / 4, height: h / 4, modeOverride: .photogrammetry) {
-                        var mask = [Bool](repeating: false, count: (w / 4) * (h / 4))
-                        gb.worldXyzBytes.withUnsafeBytes { raw in
-                            let f = raw.bindMemory(to: Float.self)
-                            for p in 0..<mask.count {
-                                mask[p] = (f[p * 4 + 3] < 0.5)
-                            }
-                        }
-                        flyoverSkyMask = mask
-                    }
-
                     var targetFloats = [SIMD4<Float>](repeating: .zero, count: w * h)
+                    var targetDepths = [Float](repeating: 0.0, count: w * h)
                     let carPitchSin = sin(Float(-33.0) * .pi / 180.0)
                     // Run Apple Neural Engine person segmentation on horizontal street views to mask out
                     // moving pedestrians/crowds (e.g. Westminster Bridge) so they never bake into floaters!
@@ -309,15 +313,23 @@ final class GaussianSplatBaker {
                                 let g = Float(bytes[pIdx * 4 + 1]) / 255.0
                                 let b = Float(bytes[pIdx * 4 + 2]) / 255.0
                                 let isPerson = (personMask != nil && personMask![pIdx] > 96)
-                                let valid: Float = (dir.z < carPitchSin || isPerson) ? 0.0 : 1.0
-                                targetFloats[pIdx] = SIMD4<Float>(r, g, b, valid)
-
-                                if valid > 0.5 && (pIdx % 37 == 0) && dir.z > -0.15 && dir.z < 0.28 {
-                                    streetBuildingStats.add(SIMD3<Float>(r, g, b))
-                                }
-                                if let sMask = flyoverSkyMask, (px % 4 == 0) && (py % 4 == 0) && dir.z > 0.22 {
-                                    let mIdx = (py / 4) * (w / 4) + (px / 4)
-                                    if mIdx < sMask.count && sMask[mIdx] {
+                                let zM = (mcp4Depth != nil && pIdx < mcp4Depth!.count) ? mcp4Depth![pIdx] : 0.0
+                                if dir.z < carPitchSin || isPerson {
+                                    targetFloats[pIdx] = SIMD4<Float>(r, g, b, 0.0)
+                                    targetDepths[pIdx] = 0.0
+                                } else if zM > 0.8 && zM < 54.0 {
+                                    // Real MCP4 street facade/road/tree surface -> supervise RGB + metric depth!
+                                    targetFloats[pIdx] = SIMD4<Float>(r, g, b, 1.0)
+                                    targetDepths[pIdx] = zM
+                                    if (pIdx % 37 == 0) && dir.z > -0.15 && dir.z < 0.28 {
+                                        streetBuildingStats.add(SIMD3<Float>(r, g, b))
+                                    }
+                                } else {
+                                    // Open sky OR distant background beyond 54 m (already crisply modeled by Flyover C3M!)
+                                    // Drive alpha -> 0 so ZERO sky clouds or distant intersection picket-fence floaters form!
+                                    targetFloats[pIdx] = SIMD4<Float>(r, g, b, dir.z > 0.14 ? 1.0 : 0.0)
+                                    targetDepths[pIdx] = -1.0
+                                    if dir.z > 0.14 && (px % 4 == 0) && (py % 4 == 0) {
                                         skyAccum.add(dir: dir, rgb: SIMD3<Float>(r, g, b))
                                     }
                                 }
@@ -330,9 +342,17 @@ final class GaussianSplatBaker {
                         length: targetFloats.count * MemoryLayout<SIMD4<Float>>.stride,
                         options: .storageModeShared
                     ) {
+                        let depBuf = engine.device.makeBuffer(
+                            bytes: targetDepths,
+                            length: targetDepths.count * MemoryLayout<Float>.stride,
+                            options: .storageModeShared
+                        )
                         streetViews.append(GSTrainingView(
                             pose: pose, width: w, height: h,
-                            targetBuffer: tgtBuf, lossWeight: 1.0, isStreetView: true
+                            targetBuffer: tgtBuf,
+                            targetDepthBuffer: depBuf,
+                            lossWeight: 1.0,
+                            isStreetView: true
                         ))
                     }
                 }
@@ -354,59 +374,69 @@ final class GaussianSplatBaker {
             fraction: 0.22, iter: 0, totalIters: config.totalIters, psnrDb: 0, gaussianCount: 0
         ))
 
-        // 3. Render multi-altitude Flyover 3D oblique & bird's-eye views + collect World-XYZ seeds!
+        // 3. Center the street corridor accurately around the harvested Look Around stops.
+        //    Only fall back to Flyover aerial views if there is ZERO Look Around coverage (e.g. Yosemite),
+        //    so urban 3DGS NEVER fights cross-year Flyover lighting or overwrites crisp Flyover skyscrapers!
         let groundZ: Float = streetAltCount > 0 ? (streetAltSum / Float(streetAltCount)) : (minUp + 12.0)
-        let ringCenter = SIMD3<Float>(blockCenterEnu.x, blockCenterEnu.y, groundZ)
+        let ringCenter: SIMD3<Float>
+        if !streetCameraEyes.isEmpty {
+            var sum = SIMD3<Float>.zero
+            for e in streetCameraEyes { sum += e }
+            ringCenter = sum / Float(streetCameraEyes.count)
+        } else {
+            ringCenter = SIMD3<Float>(blockCenterEnu.x, blockCenterEnu.y, groundZ)
+        }
         let heightSpan = max(35.0, maxUp - groundZ)
 
-        // Generate 36 aerial + mid-altitude + bird's-eye cameras orbiting the street block
         var aerialCandidatePoses: [FreeCameraPose] = []
-        let rings: [(radius: Float, altAboveGround: Float, count: Int, targetZOff: Float, fov: Float)] = [
-            (config.streetRadiusM * 0.95, min(65.0, heightSpan * 0.45 + 22.0),  12, 18.0, 56.0),
-            (config.streetRadiusM * 1.45, min(145.0, heightSpan * 0.85 + 45.0), 12, 24.0, 52.0),
-            (config.streetRadiusM * 1.65, min(280.0, heightSpan * 1.35 + 95.0),  8, 12.0, 50.0),
-            (config.streetRadiusM * 0.55, min(320.0, heightSpan * 1.50 + 120.0), 4,  0.0, 56.0),
-        ]
-        for (rIdx, ring) in rings.enumerated() {
-            for i in 0..<ring.count {
-                let ang = (Float(i) + Float(rIdx) * 0.37) * (2.0 * .pi / Float(ring.count))
-                let eye = SIMD3<Float>(
-                    ringCenter.x + cos(ang) * ring.radius,
-                    ringCenter.y + sin(ang) * ring.radius,
-                    ringCenter.z + ring.altAboveGround
-                )
-                let target = SIMD3<Float>(ringCenter.x, ringCenter.y, ringCenter.z + ring.targetZOff)
-                let fwd = normalize(target - eye)
-                let right = normalize(cross(fwd, SIMD3<Float>(0, 0, 1)))
-                let up = cross(right, fwd)
-                aerialCandidatePoses.append(FreeCameraPose(
-                    eye: eye, forward: fwd, right: right, up: up, fovYDeg: ring.fov
-                ))
-            }
-        }
-
         var rawAerialCaptures: [(pose: FreeCameraPose, gb: MetalGBufferCapture)] = []
         var aerialBuildingStats = RunningColorStats()
 
-        for pose in aerialCandidatePoses {
-            if shouldCancel() { return nil }
-            guard let gb = renderer.renderGBuffer(pose: pose, width: w, height: h, modeOverride: .photogrammetry),
-                  gb.validFraction >= 0.25, gb.nearDepthP25 >= 16.0 else {
-                continue
+        if streetViews.isEmpty {
+            let rings: [(radius: Float, altAboveGround: Float, count: Int, targetZOff: Float, fov: Float)] = [
+                (config.streetRadiusM * 0.95, min(65.0, heightSpan * 0.45 + 22.0),  12, 18.0, 56.0),
+                (config.streetRadiusM * 1.45, min(145.0, heightSpan * 0.85 + 45.0), 12, 24.0, 52.0),
+                (config.streetRadiusM * 1.65, min(280.0, heightSpan * 1.35 + 95.0),  8, 12.0, 50.0),
+                (config.streetRadiusM * 0.55, min(320.0, heightSpan * 1.50 + 120.0), 4,  0.0, 56.0),
+            ]
+            for (rIdx, ring) in rings.enumerated() {
+                for i in 0..<ring.count {
+                    let ang = (Float(i) + Float(rIdx) * 0.37) * (2.0 * .pi / Float(ring.count))
+                    let eye = SIMD3<Float>(
+                        ringCenter.x + cos(ang) * ring.radius,
+                        ringCenter.y + sin(ang) * ring.radius,
+                        ringCenter.z + ring.altAboveGround
+                    )
+                    let target = SIMD3<Float>(ringCenter.x, ringCenter.y, ringCenter.z + ring.targetZOff)
+                    let fwd = normalize(target - eye)
+                    let right = normalize(cross(fwd, SIMD3<Float>(0, 0, 1)))
+                    let up = cross(right, fwd)
+                    aerialCandidatePoses.append(FreeCameraPose(
+                        eye: eye, forward: fwd, right: right, up: up, fovYDeg: ring.fov
+                    ))
+                }
             }
-            rawAerialCaptures.append((pose, gb))
-            gb.rgba.withUnsafeBytes { cRaw in
-                gb.worldXyzBytes.withUnsafeBytes { xRaw in
-                    let cb = cRaw.bindMemory(to: UInt8.self)
-                    let xf = xRaw.bindMemory(to: Float.self)
-                    let total = w * h
-                    for p in stride(from: 0, to: total, by: 41) {
-                        if xf[p * 4 + 3] > 0.5 {
-                            aerialBuildingStats.add(SIMD3<Float>(
-                                Float(cb[p * 4]) / 255.0,
-                                Float(cb[p * 4 + 1]) / 255.0,
-                                Float(cb[p * 4 + 2]) / 255.0
-                            ))
+
+            for pose in aerialCandidatePoses {
+                if shouldCancel() { return nil }
+                guard let gb = renderer.renderGBuffer(pose: pose, width: w, height: h, modeOverride: .photogrammetry),
+                      gb.validFraction >= 0.25, gb.nearDepthP25 >= 16.0 else {
+                    continue
+                }
+                rawAerialCaptures.append((pose, gb))
+                gb.rgba.withUnsafeBytes { cRaw in
+                    gb.worldXyzBytes.withUnsafeBytes { xRaw in
+                        let cb = cRaw.bindMemory(to: UInt8.self)
+                        let xf = xRaw.bindMemory(to: Float.self)
+                        let total = w * h
+                        for p in stride(from: 0, to: total, by: 41) {
+                            if xf[p * 4 + 3] > 0.5 {
+                                aerialBuildingStats.add(SIMD3<Float>(
+                                    Float(cb[p * 4]) / 255.0,
+                                    Float(cb[p * 4 + 1]) / 255.0,
+                                    Float(cb[p * 4 + 2]) / 255.0
+                                ))
+                            }
                         }
                     }
                 }
@@ -451,22 +481,21 @@ final class GaussianSplatBaker {
             }
         }
 
-        // First build clean street-level MCP4 seeds at 0.42 m spacing (~45-60k seeds so adaptive
-        // densification retains >300k growth budget to place crisp detail only where views agree!)
+        // Dense clean street-level MCP4 seeds at 0.34 m spacing so facades start crisp right on the walls!
         var streetVoxelMap: [Int64: (posSum: SIMD3<Float>, colSum: SIMD3<Float>, count: Int, scale: Float)] = [:]
-        streetVoxelMap.reserveCapacity(65_000)
+        streetVoxelMap.reserveCapacity(90_000)
         for i in 0..<streetSeedPositions.count {
             let p = streetSeedPositions[i]
             let c = streetSeedColors[i]
-            let gx = Int64(floor(p.x / 0.42))
-            let gy = Int64(floor(p.y / 0.42))
-            let gz = Int64(floor(p.z / 0.42))
+            let gx = Int64(floor(p.x / 0.34))
+            let gy = Int64(floor(p.y / 0.34))
+            let gz = Int64(floor(p.z / 0.34))
             let h1 = (gx &* 73856093) ^ (gy &* 19349663) ^ (gz &* 83492791)
             if var cur = streetVoxelMap[h1] {
                 cur.posSum += p; cur.colSum += c; cur.count += 1
                 streetVoxelMap[h1] = cur
             } else {
-                streetVoxelMap[h1] = (p, c, 1, 0.24)
+                streetVoxelMap[h1] = (p, c, 1, 0.19)
             }
         }
 
@@ -527,18 +556,19 @@ final class GaussianSplatBaker {
                 aerialViews.append(GSTrainingView(
                     pose: pose, width: w, height: h,
                     targetBuffer: tgtBuf,
-                    lossWeight: streetViews.isEmpty ? 1.0 : 0.60,
+                    targetDepthBuffer: nil,
+                    lossWeight: 1.0,
                     isStreetView: false
                 ))
             }
         }
 
         let allViewsEmpty = streetViews.isEmpty && aerialViews.isEmpty
-        guard !allViewsEmpty, !voxelMap.isEmpty else { return nil }
+        guard !allViewsEmpty, (!streetVoxelMap.isEmpty || !voxelMap.isEmpty) else { return nil }
 
-        // Keep ALL fine street MCP4 seeds + up to ~95k Flyover aerial seeds so street facades start dense!
+        // Keep ALL fine street MCP4 seeds (and aerial seeds ONLY in Flyover-only fallback mode!)
         var seeds: [GSSeedPoint] = []
-        seeds.reserveCapacity(streetVoxelMap.count + 95_000)
+        seeds.reserveCapacity(streetVoxelMap.count + (streetViews.isEmpty ? 95_000 : 0))
         for entry in streetVoxelMap.values {
             let inv = 1.0 / Float(entry.count)
             seeds.append(GSSeedPoint(
@@ -547,19 +577,21 @@ final class GaussianSplatBaker {
                 initialScale: entry.scale
             ))
         }
-        let targetAerialSeeds = 95_000
-        let keepProb = Double(targetAerialSeeds) / Double(max(voxelMap.count, 1))
-        var accum = 0.0
-        for entry in voxelMap.values {
-            accum += keepProb
-            if accum >= 1.0 {
-                accum -= 1.0
-                let inv = 1.0 / Float(entry.count)
-                seeds.append(GSSeedPoint(
-                    position: entry.posSum * inv,
-                    colorRgb: entry.colSum * inv,
-                    initialScale: entry.scale
-                ))
+        if streetViews.isEmpty {
+            let targetAerialSeeds = 95_000
+            let keepProb = Double(targetAerialSeeds) / Double(max(voxelMap.count, 1))
+            var accum = 0.0
+            for entry in voxelMap.values {
+                accum += keepProb
+                if accum >= 1.0 {
+                    accum -= 1.0
+                    let inv = 1.0 / Float(entry.count)
+                    seeds.append(GSSeedPoint(
+                        position: entry.posSum * inv,
+                        colorRgb: entry.colSum * inv,
+                        initialScale: entry.scale
+                    ))
+                }
             }
         }
 
@@ -569,9 +601,9 @@ final class GaussianSplatBaker {
         engine.locationTitle = locationTitle
         engine.blockCenterEnu = ringCenter
         engine.blockRadiusM = config.streetRadiusM
-        // Degree 1 SH gives realistic view-dependent daylight/glass sheen with zero sparse-view SH2 rainbow blobs!
-        engine.activeShDegree = 1
-        engine.initialize(from: seeds, initialOpacity: 0.20)
+        // Pure diffuse SH0 guarantees ZERO novel-view sign-flip black blotches on 1D street corridors!
+        engine.activeShDegree = 0
+        engine.initialize(from: seeds, initialOpacity: 0.24)
 
         if let dbg = config.debugDir {
             if let sv = streetViews.first {

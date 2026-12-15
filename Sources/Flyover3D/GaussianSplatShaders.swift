@@ -231,24 +231,27 @@ kernel void gs_project_forward(
 
     if (tx1 <= tx0 || ty1 <= ty0) return;
 
-    // Evaluate SH color (degree 0, 1, or 2)
-    float3 rgb = 0.5f + SH_C0 * sh0[gid].xyz;
+    // Evaluate SH color (degree 0, 1, or 2) with bounded directional delta so sparse/unseen
+    // angles can NEVER flip negative into pitch-black blotches!
+    float3 baseRgb = 0.5f + SH_C0 * sh0[gid].xyz;
+    float3 shDelta = float3(0.0f);
     int shDeg = int(round(cam.up.w));
     if (shDeg >= 1) {
         float dLen = max(length(d), 1e-8f);
         float3 dir = d / dLen;
         float x = dir.x, y = dir.y, z = dir.z;
         uint base = gid * 8;
-        rgb += SH_C1 * (-y * shRest[base + 0].xyz + z * shRest[base + 1].xyz - x * shRest[base + 2].xyz);
+        shDelta += SH_C1 * (-y * shRest[base + 0].xyz + z * shRest[base + 1].xyz - x * shRest[base + 2].xyz);
         if (shDeg >= 2) {
             float xx = x * x, yy = y * y, zz = z * z;
-            rgb += SH_C2_0 * (x * y) * shRest[base + 3].xyz
-                 + SH_C2_1 * (y * z) * shRest[base + 4].xyz
-                 + SH_C2_2 * (2.0f * zz - xx - yy) * shRest[base + 5].xyz
-                 + SH_C2_3 * (x * z) * shRest[base + 6].xyz
-                 + SH_C2_4 * (xx - yy) * shRest[base + 7].xyz;
+            shDelta += SH_C2_0 * (x * y) * shRest[base + 3].xyz
+                     + SH_C2_1 * (y * z) * shRest[base + 4].xyz
+                     + SH_C2_2 * (2.0f * zz - xx - yy) * shRest[base + 5].xyz
+                     + SH_C2_3 * (x * z) * shRest[base + 6].xyz
+                     + SH_C2_4 * (xx - yy) * shRest[base + 7].xyz;
         }
     }
+    float3 rgb = baseRgb + clamp(shDelta, float3(-0.22f), float3(0.22f));
     uint clampMask = 0;
     if (rgb.x < 0.0f) { rgb.x = 0.0f; clampMask |= 1u; }
     if (rgb.y < 0.0f) { rgb.y = 0.0f; clampMask |= 2u; }
@@ -819,7 +822,9 @@ kernel void gs_rasterize_backward(
     device float*        gradConic   [[buffer(11)]], // 3 * N floats
     device float*        gradOpacity [[buffer(12)]], // 1 * N floats
     device float*        gradColor   [[buffer(13)]], // 3 * N floats
-    device float*        gradAbs2D   [[buffer(14)]]  // 1 * N floats (densification metric)
+    device float*        gradDepth   [[buffer(14)]], // 1 * N floats (exact MCP4 metric depth supervision)
+    const device float*  outDepthBuf [[buffer(15)]], // forward expected depth per pixel
+    const device float*  targetDepth [[buffer(16)]]  // >0 = MCP4 surface z_gt (m), <0 = confirmed open sky, 0 = unsupervised
 ) {
     uint W = cam.dims.x;
     uint H = cam.dims.y;
@@ -837,6 +842,9 @@ kernel void gs_rasterize_backward(
     uint   lastContrib = 0;
     float3 dL_dpix = float3(0.0f);
     float3 bg = float3(0.0f);
+    float  dL_dT_sky = 0.0f;
+    float  gZ = 0.0f;
+    float  zGt = 0.0f;
 
     if (inside) {
         uint pixIdx = py * W + px;
@@ -849,15 +857,33 @@ kernel void gs_rasterize_backward(
         bg = sampleSkyDome(
             rayDir, skyDome, cam.counts.z, cam.counts.w, uint(cam.bgAndMisc.w), cam.bgAndMisc.xyz
         );
+
+        zGt = targetDepth[pixIdx];
+        float invPix = cam.forward.w / max(float(W * H), 1.0f);
+        if (zGt < -0.5f) {
+            // Confirmed open-sky pixel: drive accumulated opacity (1 - T_final)^2 -> 0 (zero sky floaters!)
+            dL_dT_sky = -2.0f * (0.14f * invPix) * (1.0f - T_final);
+        } else if (zGt > 0.5f) {
+            float alphaOut = 1.0f - T_final;
+            if (alphaOut > 0.02f) {
+                float accumDepth = outDepthBuf[pixIdx] * alphaOut;
+                float zEff = accumDepth + T_final * zGt;
+                float denom = max(zGt, 2.5f);
+                float err = (zEff - zGt) / denom;
+                gZ = ((0.09f * invPix) / denom) * (err / sqrt(err * err + 0.0004f));
+            }
+        }
     }
 
     float  T = T_final;
     float3 accumRec = float3(0.0f); // suffix color sum: sum_{k > j} alpha_k * T_k / T_{j+1} * c_k
+    float  accumZRec = 0.0f;        // suffix depth sum: sum_{k > j} alpha_k * T_k / T_{j+1} * z_k
     float  lastAlpha = 0.0f;
     float3 lastColor = float3(0.0f);
+    float  lastZ = 0.0f;
 
     threadgroup uint   shGid[256];
-    threadgroup float2 shXY[256];
+    threadgroup float3 shXYDepth[256];
     threadgroup float4 shConicOp[256];
     threadgroup float3 shCol[256];
     threadgroup atomic_uint tgMaxContrib;
@@ -884,7 +910,7 @@ kernel void gs_rasterize_backward(
         if (lidx < batchSize) {
             uint g = sortedVals[batchStart + lidx];
             shGid[lidx] = g;
-            shXY[lidx] = projXYR[g].xy;
+            shXYDepth[lidx] = projXYR[g].xyz;
             shConicOp[lidx] = projConicOp[g];
             shCol[lidx] = projColor[g].xyz;
         }
@@ -897,10 +923,11 @@ kernel void gs_rasterize_backward(
             float dca = 0.0f, dcb = 0.0f, dcc = 0.0f;
             float dop = 0.0f;
             float dr = 0.0f, dg = 0.0f, db = 0.0f;
+            float dz = 0.0f;
             bool active = false;
 
             if (inside && globalIdx <= lastContrib) {
-                float2 d = pxf - shXY[j];
+                float2 d = pxf - shXYDepth[j].xy;
                 float4 co = shConicOp[j];
                 float power = -0.5f * (co.x * d.x * d.x + co.z * d.y * d.y) - co.y * d.x * d.y;
                 if (power <= 0.0f) {
@@ -910,6 +937,7 @@ kernel void gs_rasterize_backward(
                     if (alpha >= (1.0f / 255.0f)) {
                         active = true;
                         float3 col = shCol[j];
+                        float  zg = shXYDepth[j].z;
 
                         // Exact back-to-front T reconstruction
                         T = T / max(1.0f - alpha, 1e-6f);
@@ -918,13 +946,19 @@ kernel void gs_rasterize_backward(
                         dr = dCh_dColor * dL_dpix.x;
                         dg = dCh_dColor * dL_dpix.y;
                         db = dCh_dColor * dL_dpix.z;
+                        dz = dCh_dColor * gZ;
 
-                        accumRec = lastAlpha * lastColor + (1.0f - lastAlpha) * accumRec;
+                        accumRec  = lastAlpha * lastColor + (1.0f - lastAlpha) * accumRec;
+                        accumZRec = lastAlpha * lastZ     + (1.0f - lastAlpha) * accumZRec;
                         lastAlpha = alpha;
                         lastColor = col;
+                        lastZ     = zg;
 
-                        // Exact dL/d(alpha) including sky dome background term
-                        float dL_dAlpha = dot(dL_dpix, T * (col - accumRec) - (T_final / max(1.0f - alpha, 1e-6f)) * bg);
+                        float tRatio = T_final / max(1.0f - alpha, 1e-6f);
+                        // Exact dL/d(alpha) including sky dome, open-sky alpha penalty, and MCP4 metric depth loss!
+                        float dL_dAlpha = dot(dL_dpix, T * (col - accumRec) - tRatio * bg)
+                                        - dL_dT_sky * tRatio
+                                        + gZ * (T * (zg - accumZRec) - tRatio * zGt);
 
                         if (rawAlpha < 0.99f) {
                             dop = dL_dAlpha * G;
@@ -952,6 +986,7 @@ kernel void gs_rasterize_backward(
                 float s_dr  = simd_sum(dr);
                 float s_dg  = simd_sum(dg);
                 float s_db  = simd_sum(db);
+                float s_dz  = simd_sum(dz);
 
                 if (simdLane == 0) {
                     uint g = shGid[j];
@@ -964,6 +999,9 @@ kernel void gs_rasterize_backward(
                     atomicAddFloat(&gradColor[g * 3 + 0],  s_dr);
                     atomicAddFloat(&gradColor[g * 3 + 1],  s_dg);
                     atomicAddFloat(&gradColor[g * 3 + 2],  s_db);
+                    if (s_dz != 0.0f) {
+                        atomicAddFloat(&gradDepth[g], s_dz);
+                    }
                 }
             }
         }
@@ -997,7 +1035,8 @@ kernel void gs_project_backward(
     device float4*       outGradSh0     [[buffer(17)]],
     device float4*       outGradShRest  [[buffer(18)]],
     device float*        densifyGradSum [[buffer(19)]],
-    device uint*         densifyGradCnt [[buffer(20)]]
+    device uint*         densifyGradCnt [[buffer(20)]],
+    const device float*  gradDepth      [[buffer(21)]]
 ) {
     uint N = cam.counts.x;
     if (gid >= N) return;
@@ -1233,6 +1272,7 @@ kernel void gs_project_backward(
         dzc += dj12 * (fy * ty * invZ2 * invZ);
     }
 
+    dzc += gradDepth[gid];
     float3 dMeanWorld = dxc * rAxis + dyc * dAxis + dzc * fAxis + dMeanFromSH;
     outGradMean[gid] = float4(dMeanWorld, 0.0f);
 }

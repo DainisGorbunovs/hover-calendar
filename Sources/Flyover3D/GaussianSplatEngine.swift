@@ -10,8 +10,10 @@ struct GSTrainingView {
     let pose: FreeCameraPose
     let width: Int
     let height: Int
-    /// Target RGB8 + mask alpha (`a = 255` valid, `a = 0` masked car roof), stored as `SIMD4<Float>` in `[0, 1]` on GPU.
+    /// Target RGB8 + mask alpha (`a = 255` valid, `a = 0` masked car roof/pedestrian), stored as `SIMD4<Float>` in `[0, 1]` on GPU.
     let targetBuffer: MTLBuffer
+    /// Optional per-pixel depth/sky supervision (`>0` = MCP4 surface z_gt in m, `<0` = confirmed open sky, `0` = unsupervised).
+    let targetDepthBuffer: MTLBuffer?
     let lossWeight: Float
     let isStreetView: Bool
 }
@@ -171,7 +173,7 @@ final class GaussianSplatEngine {
     private var gradConicBuf: MTLBuffer!
     private var gradOpacityBuf: MTLBuffer!
     private var gradColorBuf: MTLBuffer!
-    private var gradAbs2DBuf: MTLBuffer!
+    private var gradDepthBuf: MTLBuffer!
 
     private var outGradMeanBuf: MTLBuffer!
     private var outGradScaleBuf: MTLBuffer!
@@ -204,6 +206,7 @@ final class GaussianSplatEngine {
     private var outFinalTBuf: MTLBuffer!
     private var outNContribBuf: MTLBuffer!
     private var outDepthBuf: MTLBuffer!
+    private var zeroDepthBuf: MTLBuffer!
     private var ssimStatsBuf: MTLBuffer!
     private var dL_dRGBBuf: MTLBuffer!
     private var lossAccumBuf: MTLBuffer!
@@ -356,7 +359,7 @@ final class GaussianSplatEngine {
         gradConicBuf = allocBuf(newCap * 3 * s1)
         gradOpacityBuf = allocBuf(newCap * s1)
         gradColorBuf = allocBuf(newCap * 3 * s1)
-        gradAbs2DBuf = allocBuf(newCap * s1)
+        gradDepthBuf = allocBuf(newCap * s1)
 
         outGradMeanBuf = allocBuf(newCap * s4)
         outGradScaleBuf = allocBuf(newCap * s4)
@@ -421,6 +424,7 @@ final class GaussianSplatEngine {
         outFinalTBuf = allocBuf(pixels * MemoryLayout<Float>.stride)
         outNContribBuf = allocBuf(pixels * MemoryLayout<UInt32>.stride)
         outDepthBuf = allocBuf(pixels * MemoryLayout<Float>.stride)
+        zeroDepthBuf = allocBuf(pixels * MemoryLayout<Float>.stride)
         ssimStatsBuf = allocBuf(pixels * MemoryLayout<SSIMStatsLayout>.stride)
         dL_dRGBBuf = allocBuf(pixels * MemoryLayout<SIMD4<Float>>.stride)
 
@@ -894,6 +898,7 @@ final class GaussianSplatEngine {
         blit.fill(buffer: gradConicBuf, range: 0..<(n * 3 * 4), value: 0)
         blit.fill(buffer: gradOpacityBuf, range: 0..<(n * 4), value: 0)
         blit.fill(buffer: gradColorBuf, range: 0..<(n * 3 * 4), value: 0)
+        blit.fill(buffer: gradDepthBuf, range: 0..<(n * 4), value: 0)
         blit.endEncoding()
 
         // 1. L1 + 7x7 Gaussian SSIM stats
@@ -943,7 +948,9 @@ final class GaussianSplatEngine {
             encBwd.setBuffer(gradConicBuf, offset: 0, index: 11)
             encBwd.setBuffer(gradOpacityBuf, offset: 0, index: 12)
             encBwd.setBuffer(gradColorBuf, offset: 0, index: 13)
-            encBwd.setBuffer(gradAbs2DBuf, offset: 0, index: 14)
+            encBwd.setBuffer(gradDepthBuf, offset: 0, index: 14)
+            encBwd.setBuffer(outDepthBuf, offset: 0, index: 15)
+            encBwd.setBuffer(view.targetDepthBuffer ?? zeroDepthBuf, offset: 0, index: 16)
             encBwd.dispatchThreadgroups(
                 MTLSize(width: tilesX, height: tilesY, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1)
@@ -975,6 +982,7 @@ final class GaussianSplatEngine {
         encProjBwd.setBuffer(outGradShRestBuf, offset: 0, index: 18)
         encProjBwd.setBuffer(densifyGradSumBuf, offset: 0, index: 19)
         encProjBwd.setBuffer(densifyGradCntBuf, offset: 0, index: 20)
+        encProjBwd.setBuffer(gradDepthBuf, offset: 0, index: 21)
         encProjBwd.dispatchThreadgroups(tgN, threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         encProjBwd.endEncoding()
 
@@ -1618,8 +1626,16 @@ final class GaussianSplatEngine {
             }
         }
         let tgtBuf = device.makeBuffer(bytes: tgt, length: tgt.count * MemoryLayout<SIMD4<Float>>.stride, options: .storageModeShared)!
+        // Depth + open-sky supervision target (upper half = sky (-1), lower half = known MCP4 depth 4.9 m)
+        var tgtDepth = [Float](repeating: 0, count: w * h)
+        for y in 0..<h {
+            for x in 0..<w {
+                tgtDepth[y * w + x] = (y < h / 2) ? -1.0 : 4.9
+            }
+        }
+        let tgtDepthBuf = device.makeBuffer(bytes: tgtDepth, length: tgtDepth.count * MemoryLayout<Float>.stride, options: .storageModeShared)!
         let pose = FreeCameraPose.fromYawPitchRoll(eye: SIMD3<Float>(0, 0, 0), yawDeg: 0, pitchDeg: 0, fovYDeg: 52)
-        let view = GSTrainingView(pose: pose, width: w, height: h, targetBuffer: tgtBuf, lossWeight: 1.0, isStreetView: true)
+        let view = GSTrainingView(pose: pose, width: w, height: h, targetBuffer: tgtBuf, targetDepthBuffer: tgtDepthBuf, lossWeight: 1.0, isStreetView: true)
 
         // Analytical gradient (iter=1000 so full SH degree 2 is active, applyAdam=false)
         _ = trainStep(view: view, iter: 1000, totalIters: 1000, sceneExtent: 10, applyAdam: false)
@@ -1638,8 +1654,11 @@ final class GaussianSplatEngine {
             defer { stateLock.unlock() }
             _ = runForwardLocked(pose: pose, width: w, height: h, shDegree: 2, skyMode: 0)
             let pred = outImageBuf.contents().bindMemory(to: SIMD4<Float>.self, capacity: w * h)
+            let predDepth = outDepthBuf.contents().bindMemory(to: Float.self, capacity: w * h)
+            let predFinalT = outFinalTBuf.contents().bindMemory(to: Float.self, capacity: w * h)
             var l1Sum: Double = 0
             var dssimSum: Double = 0
+            var auxSum: Double = 0
             let c1 = 0.01 * 0.01
             let c2 = 0.03 * 0.03
             for py in 0..<h {
@@ -1648,6 +1667,19 @@ final class GaussianSplatEngine {
                     let pr = pred[idx]
                     let tg = tgt[idx]
                     l1Sum += (abs(Double(pr.x - tg.x)) + abs(Double(pr.y - tg.y)) + abs(Double(pr.z - tg.z))) / 3.0
+
+                    let zGt = Double(tgtDepth[idx])
+                    let tF = Double(predFinalT[idx])
+                    if zGt < -0.5 {
+                        let aOut = 1.0 - tF
+                        auxSum += 0.14 * aOut * aOut
+                    } else if zGt > 0.5 && (1.0 - tF) > 0.02 {
+                        let aOut = 1.0 - tF
+                        let zEff = Double(predDepth[idx]) * aOut + tF * zGt
+                        let denom = max(zGt, 2.5)
+                        let err = (zEff - zGt) / denom
+                        auxSum += 0.09 * (sqrt(err * err + 0.0004) - 0.02)
+                    }
 
                     var muX = SIMD3<Double>.zero, muY = SIMD3<Double>.zero
                     var eXX = SIMD3<Double>.zero, eYY = SIMD3<Double>.zero, eXY = SIMD3<Double>.zero
@@ -1678,7 +1710,7 @@ final class GaussianSplatEngine {
                 }
             }
             let nPix = Double(w * h)
-            return 0.8 * (l1Sum / nPix) + 0.2 * (dssimSum / nPix)
+            return 0.8 * (l1Sum / nPix) + 0.2 * (dssimSum / nPix) + (auxSum / nPix)
         }
 
         let l0 = evalLossDouble()

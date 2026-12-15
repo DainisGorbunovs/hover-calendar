@@ -346,6 +346,175 @@ impl Mcp4Mesh {
         }
         (out_pos, out_col)
     }
+
+    /// Build a clean, depth-discontinuity-filtered 3D triangle mesh in an arbitrary target
+    /// `EnuFrame` for real-time Multi-View Projective Texturing (Apple Maps / Unstructured
+    /// Lumigraph Street-to-Sky rendering) AND per-pixel 3DGS depth supervision.
+    ///
+    /// Drops sky proxy shells (`r > max_dist_m`), capture-car roof hits directly beneath the
+    /// camera, and stretched grazing "rubber-sheet" depth-cliff triangles so real building
+    /// facades, curbs, roads, and street signs project at full 4K HEIC sharpness with zero streaks.
+    ///
+    /// Returns `(positions_enu, normals_enu, indices)` where every normal points back toward the
+    /// capture camera eye for clean view-angle weighting.
+    pub fn build_projective_mesh_in_frame(
+        &self,
+        target_frame: &crate::flyover::EnuFrame,
+        max_dist_m: f32,
+    ) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u32>) {
+        let local_frame = crate::flyover::EnuFrame::from_lla(
+            self.pose.lat,
+            self.pose.lon,
+            self.pose.alt,
+        );
+        let eye_target = target_frame.lla_to_enu(self.pose.lat, self.pose.lon, self.pose.alt);
+
+        let mut out_pos: Vec<[f32; 3]> = Vec::with_capacity(self.total_vertices());
+        let mut out_norm_acc: Vec<[f32; 3]> = Vec::with_capacity(self.total_vertices());
+        let mut out_indices: Vec<u32> = Vec::with_capacity(self.total_triangles() * 3);
+
+        for face in &self.faces {
+            let n = face.vertices_enu.len();
+            if n == 0 {
+                continue;
+            }
+            let mut target_verts = Vec::with_capacity(n);
+            let mut radii = Vec::with_capacity(n);
+            for v in &face.vertices_enu {
+                let r = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                radii.push(r);
+                if r.is_finite() && r > 0.3 && r <= max_dist_m {
+                    let ecef = local_frame.enu_to_ecef([v[0] as f64, v[1] as f64, v[2] as f64]);
+                    target_verts.push(target_frame.ecef_to_enu(ecef));
+                } else {
+                    target_verts.push([0.0f32; 3]);
+                }
+            }
+
+            let mut remap: Vec<u32> = vec![u32::MAX; n];
+
+            for tri in &face.triangles {
+                let i0 = tri[0] as usize;
+                let i1 = tri[1] as usize;
+                let i2 = tri[2] as usize;
+                if i0 >= n || i1 >= n || i2 >= n {
+                    continue;
+                }
+                let r0 = radii[i0];
+                let r1 = radii[i1];
+                let r2 = radii[i2];
+                let r_min = r0.min(r1).min(r2);
+                let r_max = r0.max(r1).max(r2);
+
+                // Drop sky proxy shells, invalid depths, and near-lens artifacts
+                if !r_min.is_finite() || !r_max.is_finite() || r_min < 1.1 || r_max > max_dist_m {
+                    continue;
+                }
+
+                let v0 = face.vertices_enu[i0];
+                let v1 = face.vertices_enu[i1];
+                let v2 = face.vertices_enu[i2];
+
+                // Drop capture-car roof directly beneath the camera rig
+                let c = [
+                    (v0[0] + v1[0] + v2[0]) / 3.0,
+                    (v0[1] + v1[1] + v2[1]) / 3.0,
+                    (v0[2] + v1[2] + v2[2]) / 3.0,
+                ];
+                let c_len = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt().max(1e-5);
+                if r_min < 2.9 && (c[2] / c_len) < -0.58 {
+                    continue;
+                }
+
+                // Filter only extreme foreground-to-background depth-cliff spikes so glass windows
+                // and mullions stay 100% solid with zero missing-pane holes!
+                let ratio = r_max / r_min.max(0.5);
+                if ratio > 3.8 {
+                    continue;
+                }
+
+                let e1 = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
+                let e2 = [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]];
+                let cr = [
+                    e1[1] * e2[2] - e1[2] * e2[1],
+                    e1[2] * e2[0] - e1[0] * e2[2],
+                    e1[0] * e2[1] - e1[1] * e2[0],
+                ];
+                let cr_len = (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
+                if cr_len < 1e-6 {
+                    continue;
+                }
+                let n_local = [cr[0] / cr_len, cr[1] / cr_len, cr[2] / cr_len];
+                let c_dir = [c[0] / c_len, c[1] / c_len, c[2] / c_len];
+                let dot_view =
+                    (n_local[0] * c_dir[0] + n_local[1] * c_dir[1] + n_local[2] * c_dir[2]).abs();
+
+                let rel_jump = (r_max - r_min) / r_min.max(1.5);
+                if rel_jump > 1.6 && dot_view < 0.04 {
+                    continue;
+                }
+
+                // Compute area-weighted normal in target ENU frame
+                let p0 = target_verts[i0];
+                let p1 = target_verts[i1];
+                let p2 = target_verts[i2];
+                let te1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                let te2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+                let mut tn = [
+                    te1[1] * te2[2] - te1[2] * te2[1],
+                    te1[2] * te2[0] - te1[0] * te2[2],
+                    te1[0] * te2[1] - te1[1] * te2[0],
+                ];
+                let tc = [
+                    (p0[0] + p1[0] + p2[0]) / 3.0 - eye_target[0],
+                    (p0[1] + p1[1] + p2[1]) / 3.0 - eye_target[1],
+                    (p0[2] + p1[2] + p2[2]) / 3.0 - eye_target[2],
+                ];
+                if tn[0] * tc[0] + tn[1] * tc[1] + tn[2] * tc[2] > 0.0 {
+                    tn = [-tn[0], -tn[1], -tn[2]];
+                }
+
+                let mut map_vert = |local_idx: usize| -> u32 {
+                    if remap[local_idx] == u32::MAX {
+                        let new_idx = out_pos.len() as u32;
+                        remap[local_idx] = new_idx;
+                        out_pos.push(target_verts[local_idx]);
+                        out_norm_acc.push([0.0f32; 3]);
+                    }
+                    let idx = remap[local_idx] as usize;
+                    out_norm_acc[idx][0] += tn[0];
+                    out_norm_acc[idx][1] += tn[1];
+                    out_norm_acc[idx][2] += tn[2];
+                    remap[local_idx]
+                };
+
+                let o0 = map_vert(i0);
+                let o1 = map_vert(i1);
+                let o2 = map_vert(i2);
+                out_indices.push(o0);
+                out_indices.push(o1);
+                out_indices.push(o2);
+            }
+        }
+
+        let mut out_norm = Vec::with_capacity(out_norm_acc.len());
+        for (i, n_acc) in out_norm_acc.into_iter().enumerate() {
+            let len = (n_acc[0] * n_acc[0] + n_acc[1] * n_acc[1] + n_acc[2] * n_acc[2]).sqrt();
+            if len > 1e-6 {
+                out_norm.push([n_acc[0] / len, n_acc[1] / len, n_acc[2] / len]);
+            } else {
+                let d = [
+                    eye_target[0] - out_pos[i][0],
+                    eye_target[1] - out_pos[i][1],
+                    eye_target[2] - out_pos[i][2],
+                ];
+                let dl = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-5);
+                out_norm.push([d[0] / dl, d[1] / dl, d[2] / dl]);
+            }
+        }
+
+        (out_pos, out_norm, out_indices)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1326,5 +1495,51 @@ mod tests {
             }
         }
         eprintln!("Verified {checked} additional real MCP4 Edgebreaker meshes cleanly!");
+    }
+
+    #[test]
+    fn projective_mesh_filters_rubber_sheet_and_sky_triangles() {
+        let pose = Mcp4Pose {
+            pano_id: 1,
+            lat: 51.484,
+            lon: -0.128,
+            alt: 55.0,
+            azimuth_curve: vec![],
+            face0_mat4: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        };
+        let frame = crate::flyover::EnuFrame::from_lla(pose.lat, pose.lon, pose.alt);
+        let mesh = Mcp4Mesh {
+            pose,
+            origin_ecef: [0.0; 3],
+            faces: vec![Mcp4FaceMesh {
+                face_id: 0,
+                mat4_local_to_ecef: [0.0; 16],
+                vertices_enu: vec![
+                    // Real vertical facade triangle at ~10 m north
+                    [-2.0, 10.0, 0.0],
+                    [ 2.0, 10.0, 0.0],
+                    [ 0.0, 10.0, 4.0],
+                    // Rubber-sheet stretched triangle connecting foreground (3 m) to background (25 m)
+                    [ 0.0,  3.0, 0.0],
+                    [ 0.2,  3.0, 2.0],
+                    [ 0.1, 25.0, 1.0],
+                    // Far sky proxy triangle at 180 m
+                    [-10.0, 180.0, 40.0],
+                    [ 10.0, 180.0, 40.0],
+                    [  0.0, 180.0, 60.0],
+                ],
+                triangles: vec![[0, 1, 2], [3, 4, 5], [6, 7, 8]],
+                material_ids: vec![],
+            }],
+        };
+
+        let (pos, norm, idx) = mesh.build_projective_mesh_in_frame(&frame, 60.0);
+        assert_eq!(idx.len(), 3, "only the real facade triangle should survive");
+        assert_eq!(pos.len(), 3);
+        assert_eq!(norm.len(), 3);
+        // Outward normal of the north wall at y=+10 should point back toward origin (ny < -0.95)
+        for n in &norm {
+            assert!(n[1] < -0.95, "expected normal facing capture eye, got {:?}", n);
+        }
     }
 }

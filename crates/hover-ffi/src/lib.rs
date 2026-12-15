@@ -1012,6 +1012,29 @@ pub struct FfiMuninSplatBundle {
     /// Packed RGB8 triples `[r, g, b]` (`3 * point_count` bytes).
     pub points_rgb_bytes: Vec<u8>,
     pub point_count: u32,
+    /// Cleaned depth-discontinuity-filtered `MCP4` triangle mesh vertices in anchor ENU (`12 * mesh_vertex_count` bytes).
+    pub mesh_positions_enu_bytes: Vec<u8>,
+    /// Cleaned per-vertex outward normals in anchor ENU (`12 * mesh_vertex_count` bytes).
+    pub mesh_normals_enu_bytes: Vec<u8>,
+    /// Packed little-endian `u32` triangle indices (`12 * mesh_triangle_count` bytes).
+    pub mesh_indices_bytes: Vec<u8>,
+    pub mesh_vertex_count: u32,
+    pub mesh_triangle_count: u32,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiMuninProjectiveMesh {
+    pub pano_id: u64,
+    pub lat: f64,
+    pub lon: f64,
+    pub alt_wgs84_m: f64,
+    pub eye_enu: FfiEnuPoint,
+    pub faces: Vec<FfiMuninDecodedFace>,
+    pub positions_enu_bytes: Vec<u8>,
+    pub normals_enu_bytes: Vec<u8>,
+    pub indices_bytes: Vec<u8>,
+    pub vertex_count: u32,
+    pub triangle_count: u32,
 }
 
 fn map_munin_tile(t: munin::MuninTileData) -> FfiMuninTileData {
@@ -1296,6 +1319,25 @@ impl FfiLiveMuninClient {
         for c in &cols {
             points_rgb_bytes.extend_from_slice(c);
         }
+        let (mesh_pos, mesh_norm, mesh_idx) =
+            mesh.build_projective_mesh_in_frame(&target_frame, max_dist_m.max(58.0));
+        let mut mesh_positions_enu_bytes = Vec::with_capacity(mesh_pos.len() * 12);
+        for p in &mesh_pos {
+            mesh_positions_enu_bytes.extend_from_slice(&p[0].to_le_bytes());
+            mesh_positions_enu_bytes.extend_from_slice(&p[1].to_le_bytes());
+            mesh_positions_enu_bytes.extend_from_slice(&p[2].to_le_bytes());
+        }
+        let mut mesh_normals_enu_bytes = Vec::with_capacity(mesh_norm.len() * 12);
+        for n in &mesh_norm {
+            mesh_normals_enu_bytes.extend_from_slice(&n[0].to_le_bytes());
+            mesh_normals_enu_bytes.extend_from_slice(&n[1].to_le_bytes());
+            mesh_normals_enu_bytes.extend_from_slice(&n[2].to_le_bytes());
+        }
+        let mut mesh_indices_bytes = Vec::with_capacity(mesh_idx.len() * 4);
+        for &ix in &mesh_idx {
+            mesh_indices_bytes.extend_from_slice(&ix.to_le_bytes());
+        }
+
         let ffi_faces = faces
             .into_iter()
             .map(|f| FfiMuninDecodedFace {
@@ -1322,6 +1364,90 @@ impl FfiLiveMuninClient {
             points_enu_bytes,
             points_rgb_bytes,
             point_count: pts.len() as u32,
+            mesh_positions_enu_bytes,
+            mesh_normals_enu_bytes,
+            mesh_indices_bytes,
+            mesh_vertex_count: mesh_pos.len() as u32,
+            mesh_triangle_count: (mesh_idx.len() / 3) as u32,
+        })
+    }
+
+    /// Fetch a Look Around stop's cleaned depth-discontinuity-filtered 3D `MCP4` triangle mesh
+    /// AND native HEIC cubemap faces aligned into `(anchor_lat, anchor_lon, anchor_alt_m)` ENU
+    /// for instant 4K Multi-View Projective Texturing (Apple Maps Street-to-Sky mode).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fetch_pano_projective_mesh(
+        &self,
+        imdata_id: u64,
+        build_id: u64,
+        tile_z: u32,
+        tile_x: u32,
+        tile_y: u32,
+        lod: u32,
+        anchor_lat: f64,
+        anchor_lon: f64,
+        anchor_alt_m: f64,
+        max_dist_m: f32,
+    ) -> Result<FfiMuninProjectiveMesh, HoverFfiError> {
+        let mesh = self
+            .inner
+            .fetch_pano_mesh(imdata_id, build_id, tile_z, tile_x, tile_y)
+            .map_err(|message| HoverFfiError::Runtime { message })?;
+        let faces = self
+            .inner
+            .fetch_pano_faces(imdata_id, build_id, tile_z, tile_x, tile_y, lod)
+            .map_err(|message| HoverFfiError::Runtime { message })?;
+
+        let target_frame = flyover::EnuFrame::from_lla(anchor_lat, anchor_lon, anchor_alt_m);
+        let eye = target_frame.lla_to_enu(mesh.pose.lat, mesh.pose.lon, mesh.pose.alt);
+        let (mesh_pos, mesh_norm, mesh_idx) =
+            mesh.build_projective_mesh_in_frame(&target_frame, max_dist_m);
+
+        let mut positions_enu_bytes = Vec::with_capacity(mesh_pos.len() * 12);
+        for p in &mesh_pos {
+            positions_enu_bytes.extend_from_slice(&p[0].to_le_bytes());
+            positions_enu_bytes.extend_from_slice(&p[1].to_le_bytes());
+            positions_enu_bytes.extend_from_slice(&p[2].to_le_bytes());
+        }
+        let mut normals_enu_bytes = Vec::with_capacity(mesh_norm.len() * 12);
+        for n in &mesh_norm {
+            normals_enu_bytes.extend_from_slice(&n[0].to_le_bytes());
+            normals_enu_bytes.extend_from_slice(&n[1].to_le_bytes());
+            normals_enu_bytes.extend_from_slice(&n[2].to_le_bytes());
+        }
+        let mut indices_bytes = Vec::with_capacity(mesh_idx.len() * 4);
+        for &ix in &mesh_idx {
+            indices_bytes.extend_from_slice(&ix.to_le_bytes());
+        }
+
+        let ffi_faces = faces
+            .into_iter()
+            .map(|f| FfiMuninDecodedFace {
+                face: f.face,
+                lod: f.lod,
+                width: f.width,
+                height: f.height,
+                rgba_bytes: f.rgba_bytes,
+                from_cache: f.from_cache,
+            })
+            .collect();
+
+        Ok(FfiMuninProjectiveMesh {
+            pano_id: mesh.pose.pano_id,
+            lat: mesh.pose.lat,
+            lon: mesh.pose.lon,
+            alt_wgs84_m: mesh.pose.alt,
+            eye_enu: FfiEnuPoint {
+                east: eye[0],
+                north: eye[1],
+                up: eye[2],
+            },
+            faces: ffi_faces,
+            positions_enu_bytes,
+            normals_enu_bytes,
+            indices_bytes,
+            vertex_count: mesh_pos.len() as u32,
+            triangle_count: (mesh_idx.len() / 3) as u32,
         })
     }
 }

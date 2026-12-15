@@ -1,4 +1,5 @@
 import AppKit
+import HoverCalendarKit
 import Metal
 import SwiftUI
 import simd
@@ -296,7 +297,7 @@ struct Flyover3DApp {
         print("[3DGS Test 2] Metal Analytical vs Finite-Difference Gradients: \(gradOk ? "PASS" : "FAIL")\n  \(gradSummary)")
         if !gradOk { exit(1) }
 
-        // 3. Real Vauxhall Street-to-Sky Photorealistic 3DGS Bake (Look Around + Flyover)
+        // 3. Real Vauxhall 4K Multi-View Projective MCP4 Street Mesh + Fixed v2 Street-Corridor 3DGS
         MainActor.assumeIsolated {
             let store = FlyoverStore()
             let vauxhall = FlyoverPreset.curated[0]
@@ -305,15 +306,82 @@ struct Flyover3DApp {
             let span = store.elevationSpanMeters
             renderer.minUpMeters = span.0
             renderer.maxUpMeters = span.1
+            renderer.showStreetNodes = false
 
+            // 3A. Verify Instant 4K Multi-View Projective MCP4 Street Mesh (Apple Maps ULR)
+            if let munin = store.liveMuninClient,
+               let tile = try? munin.loadTileAt(lat: store.anchorLat, lon: store.anchorLon) {
+                let stops = tile.stops
+                var byDate: [String: [FfiMuninStop]] = [:]
+                for s in stops {
+                    byDate[String(s.capturedIso.prefix(10)), default: []].append(s)
+                }
+                if let bestDay = byDate.keys.sorted(by: >).first(where: { (byDate[$0]?.count ?? 0) >= 6 }),
+                   let dayStops = byDate[bestDay] {
+                    let sorted = dayStops.sorted {
+                        muninHaversineMeters(lat1: store.anchorLat, lon1: store.anchorLon, lat2: $0.lat, lon2: $0.lon)
+                        < muninHaversineMeters(lat1: store.anchorLat, lon1: store.anchorLon, lat2: $1.lat, lon2: $1.lon)
+                    }
+                    var picked: [FfiMuninStop] = []
+                    for s in sorted {
+                        if picked.allSatisfy({ muninHaversineMeters(lat1: $0.lat, lon1: $0.lon, lat2: s.lat, lon2: s.lon) >= 5.0 }) {
+                            picked.append(s)
+                            if picked.count >= 6 { break }
+                        }
+                    }
+                    let tMesh = CFAbsoluteTimeGetCurrent()
+                    var firstEye: SIMD3<Float>?
+                    var firstHeading: Float = 0
+                    for s in picked {
+                        let lod = min(s.maxLod, max(s.minLod, 2))
+                        if let m = try? munin.fetchPanoProjectiveMesh(
+                            imdataId: s.imdataId, buildId: s.buildId,
+                            tileZ: s.tileZ, tileX: s.tileX, tileY: s.tileY,
+                            lod: lod,
+                            anchorLat: store.anchorLat, anchorLon: store.anchorLon, anchorAltM: store.anchorAltWgs84,
+                            maxDistM: 60.0
+                        ) {
+                            let eye = SIMD3<Float>(m.eyeEnu.east, m.eyeEnu.north, m.eyeEnu.up)
+                            if firstEye == nil { firstEye = eye; firstHeading = Float(s.headingDeg) }
+                            renderer.upsertStreetMeshStop(stop: s, mesh: m, lod: lod, cameraEye: eye)
+                        }
+                    }
+                    let meshMs = (CFAbsoluteTimeGetCurrent() - tMesh) * 1000.0
+                    print(String(format: "[4K Street Mesh] Loaded %d MCP4+HEIC stops (%@) in %.0f ms", renderer.currentStreetMeshStopCount, bestDay, meshMs))
+                    if let eye = firstEye {
+                        renderer.showStreetMesh = true
+                        renderer.showGaussianSplat = false
+                        // 1) Sidewalk level
+                        let pStreet = FreeCameraPose.fromYawPitchRoll(eye: eye, yawDeg: firstHeading, pitchDeg: 8.0, fovYDeg: 62.0)
+                        try? renderer.renderPreviewPNG(width: 1280, height: 800, to: outURL.appendingPathComponent("mcp4-vauxhall-street.png"), poseOverride: pStreet)
+                        // 2) Pure novel elevated + laterally shifted 3D parallax view (between stops!)
+                        let pNovel = FreeCameraPose.fromYawPitchRoll(eye: eye + SIMD3<Float>(3.0, 4.0, 5.5), yawDeg: firstHeading + 16.0, pitchDeg: -6.0, fovYDeg: 62.0)
+                        try? renderer.renderPreviewPNG(width: 1280, height: 800, to: outURL.appendingPathComponent("mcp4-vauxhall-novel-parallax.png"), poseOverride: pNovel)
+                        // 3) Mid-air 26 m Street -> Sky cross-fade right above the road!
+                        let pMid = FreeCameraPose.fromYawPitchRoll(eye: eye + SIMD3<Float>(0.0, 0.0, 26.0), yawDeg: firstHeading + 10.0, pitchDeg: -26.0, fovYDeg: 58.0)
+                        try? renderer.renderPreviewPNG(width: 1280, height: 800, to: outURL.appendingPathComponent("mcp4-vauxhall-transition-26m.png"), poseOverride: pMid)
+                        // 4) Bird's-eye Flyover overview (must be 100% untouched razor-sharp Flyover C3M!)
+                        renderer.snapCamera(yawDeg: vauxhall.initialYawDeg, pitchDeg: vauxhall.initialPitchDeg, distance: vauxhall.initialDistance, target: SIMD3<Float>(0, 0, vauxhall.initialTargetHeight))
+                        renderer.freeCameraPose = nil
+                        try? renderer.renderPreviewPNG(width: 1280, height: 800, to: outURL.appendingPathComponent("mcp4-vauxhall-birdseye.png"))
+                    }
+                    renderer.clearStreetMeshStops()
+                }
+            }
+
+            if CommandLine.arguments.contains("--street-only") {
+                return
+            }
+
+            // 3B. Verify Fixed v2 Street-Corridor 3DGS (SH0 + MCP4 depth + open-sky alpha supervision!)
             var cfg = GSBakeConfig()
-            cfg.streetRadiusM = 95.0
-            cfg.stopSpacingM = 6.5
-            cfg.maxStops = 18
-            cfg.trainWidth = 640
-            cfg.trainHeight = 448
-            cfg.totalIters = 3600
-            cfg.maxGaussians = 450_000
+            cfg.streetRadiusM = 75.0
+            cfg.stopSpacingM = 6.0
+            cfg.maxStops = 16
+            cfg.trainWidth = 768
+            cfg.trainHeight = 512
+            cfg.totalIters = 2800
+            cfg.maxGaussians = 380_000
             cfg.preferredLod = 2
             cfg.debugDir = outURL
 
@@ -330,7 +398,7 @@ struct Flyover3DApp {
                 maxUp: span.1,
                 config: cfg,
                 onProgress: { p in
-                    if p.iter == 0 || p.iter == 40 || p.iter % 200 == 0 || p.iter == p.totalIters {
+                    if p.iter == 0 || p.iter == 40 || p.iter % 400 == 0 || p.iter == p.totalIters {
                         print("  [bake] \(p.stage)")
                         fflush(stdout)
                     }
@@ -341,60 +409,62 @@ struct Flyover3DApp {
             }
 
             print(String(
-                format: "[3DGS Test 3] Vauxhall Bake COMPLETE: %d stops (%@) -> %d street + %d aerial views -> %d Gaussians, PSNR=%.2f dB in %.1fs",
-                res.streetStopCount, res.surveyDate, res.streetViewCount, res.aerialViewCount,
+                format: "[3DGS v2 Test 3] Vauxhall Street Bake COMPLETE: %d stops (%@) -> %d street views -> %d Gaussians, PSNR=%.2f dB in %.1fs",
+                res.streetStopCount, res.surveyDate, res.streetViewCount,
                 res.gaussianCount, res.finalPsnrDb, res.elapsedSec
             ))
 
             // Save & reload standard binary 3DGS `.ply` to verify roundtrip
-            let plyURL = outURL.appendingPathComponent("vauxhall-3dgs.ply")
+            let plyURL = outURL.appendingPathComponent("vauxhall-3dgs-v2.ply")
             do {
                 try engine.savePLY(to: plyURL, trainingIters: cfg.totalIters, finalPsnrDb: res.finalPsnrDb)
                 let plySizeMB = Double((try? FileManager.default.attributesOfItem(atPath: plyURL.path)[.size] as? Int64) ?? 0) / (1024.0 * 1024.0)
                 let meta = try engine.loadPLY(from: plyURL)
                 print(String(
-                    format: "[3DGS Test 4] PLY Save/Reload OK: %.1f MB, reloaded %d Gaussians (anchor=%.5f, %.5f)",
-                    plySizeMB, engine.gaussianCount, meta?.anchorLat ?? 0, meta?.anchorLon ?? 0
+                    format: "[3DGS v2 Test 4] PLY Save/Reload OK: %.1f MB, reloaded %d Gaussians (shDeg=%d)",
+                    plySizeMB, engine.gaussianCount, meta?.shDegree ?? -1
                 ))
 
-                // Render Street-level, Novel Elevated Street Parallax, Mid-Altitude, and Bird's-Eye views!
                 if let streetPose = res.sampleStreetPose {
                     try engine.renderPNG(
                         pose: streetPose, width: 1280, height: 800,
-                        to: outURL.appendingPathComponent("3dgs-vauxhall-street.png")
+                        to: outURL.appendingPathComponent("3dgs-v2-vauxhall-street.png")
                     )
-                    // Pure novel viewpoint: elevated 5 m above road looking along the street!
                     let novelPose = FreeCameraPose.fromYawPitchRoll(
-                        eye: streetPose.eye + SIMD3<Float>(0, 0, 5.0),
-                        yawDeg: streetPose.yawDeg + 12.0,
-                        pitchDeg: -4.0,
+                        eye: streetPose.eye + SIMD3<Float>(3.0, 4.0, 5.5),
+                        yawDeg: streetPose.yawDeg + 16.0,
+                        pitchDeg: -6.0,
                         fovYDeg: 62.0
                     )
                     try engine.renderPNG(
                         pose: novelPose, width: 1280, height: 800,
-                        to: outURL.appendingPathComponent("3dgs-vauxhall-novel-street.png")
+                        to: outURL.appendingPathComponent("3dgs-v2-vauxhall-novel.png")
+                    )
+                    // Fused street + Flyover skyline at 12 m height!
+                    renderer.showGaussianSplat = true
+                    renderer.showStreetMesh = false
+                    renderer.splatStandaloneMode = false
+                    renderer.splatBlendAlpha = 1.0
+                    try renderer.renderPreviewPNG(
+                        width: 1280, height: 800,
+                        to: outURL.appendingPathComponent("3dgs-v2-vauxhall-fused-street.png"),
+                        poseOverride: novelPose,
+                        includeOverlays: true
                     )
                 }
-                try engine.renderPNG(
-                    pose: res.sampleMidPose, width: 1280, height: 800,
-                    to: outURL.appendingPathComponent("3dgs-vauxhall-mid.png")
-                )
-                try engine.renderPNG(
-                    pose: res.sampleBirdsEyePose, width: 1280, height: 800,
-                    to: outURL.appendingPathComponent("3dgs-vauxhall-birdseye.png")
-                )
-                // Also render seamless Z-composited Flyover skyline + 3DGS view!
+                // Fused bird's-eye overview -> MUST keep Flyover skyscrapers 100% spotless!
                 renderer.showGaussianSplat = true
+                renderer.showStreetMesh = false
                 renderer.splatStandaloneMode = false
                 renderer.splatBlendAlpha = 1.0
-                renderer.showStreetNodes = false
+                renderer.snapCamera(yawDeg: vauxhall.initialYawDeg, pitchDeg: vauxhall.initialPitchDeg, distance: vauxhall.initialDistance, target: SIMD3<Float>(0, 0, vauxhall.initialTargetHeight))
+                renderer.freeCameraPose = nil
                 try renderer.renderPreviewPNG(
                     width: 1280, height: 800,
-                    to: outURL.appendingPathComponent("3dgs-vauxhall-fused-flyover.png"),
-                    poseOverride: res.sampleMidPose,
+                    to: outURL.appendingPathComponent("3dgs-v2-vauxhall-birdseye-fused.png"),
                     includeOverlays: true
                 )
-                print("[3DGS Test 5] Wrote 5 PNGs to \(outURL.path)")
+                print("[3DGS v2 Test 5] Wrote all verification PNGs to \(outURL.path)")
             } catch {
                 fputs("3DGS PLY/render error: \(error)\n", stderr)
                 exit(1)

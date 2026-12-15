@@ -309,19 +309,19 @@ struct FlyoverContentView: View {
 
                 if !store.streetNodes.isEmpty && store.activeStreetPano == nil {
                     Button {
-                        store.enterNearestStreetNode()
+                        store.flyToStreetLevel()
                     } label: {
-                        Label("Street", systemImage: "figure.walk")
+                        Label("Fly Street", systemImage: "figure.walk")
                             .font(.system(size: 10.5, weight: .semibold))
                             .lineLimit(1)
                             .fixedSize()
-                            .foregroundStyle(.cyan)
+                            .foregroundStyle(.black)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .overlay(Capsule().strokeBorder(.cyan.opacity(0.35), lineWidth: 1))
+                            .background(Color.cyan, in: Capsule())
                     }
                     .buttonStyle(.plain)
+                    .help("Drop straight into 4K Street ↔ Bird's-Eye Free-Fly (F)")
                 }
 
                 // 4D Octree height slice filter
@@ -367,20 +367,15 @@ struct FlyoverContentView: View {
                         }
                     }
                 } label: {
-                    HStack(spacing: 3) {
-                        Text("z\(store.detailZoom)")
-                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 8, weight: .bold))
-                            .opacity(0.7)
-                    }
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                    .fixedSize()
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4.5)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 1))
+                    Text("z\(store.detailZoom) ▾")
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4.5)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 1))
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
@@ -404,20 +399,15 @@ struct FlyoverContentView: View {
                         }
                     }
                 } label: {
-                    HStack(spacing: 3) {
-                        Text(store.gridRadius == 0 ? "1×1" : (store.gridRadius == 1 ? "3×3" : "5×5"))
-                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 8, weight: .bold))
-                            .opacity(0.7)
-                    }
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                    .fixedSize()
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4.5)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 1))
+                    Text("\(store.gridRadius == 0 ? "1×1" : (store.gridRadius == 1 ? "3×3" : "5×5")) ▾")
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4.5)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 1))
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
@@ -432,12 +422,34 @@ struct FlyoverContentView: View {
     // -----------------------------------------------------------------------
 
     private var freeFlyBar: some View {
-        HStack(spacing: 10) {
-            Label("Street ↔ Sky Free-Fly", systemImage: "paperplane.fill")
-                .font(.system(size: 11.5, weight: .semibold))
+        HStack(spacing: 8) {
+            Label("Street ↔ Sky", systemImage: "paperplane.fill")
+                .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(.cyan)
                 .lineLimit(1)
                 .fixedSize()
+
+            Button {
+                store.showStreetMesh.toggle()
+            } label: {
+                HStack(spacing: 4) {
+                    if store.isStreamingStreetMesh {
+                        ProgressView().controlSize(.small).scaleEffect(0.55)
+                    }
+                    Text(store.showStreetMesh
+                         ? (store.loadedStreetMeshCount > 0 ? "4K Street (\(store.loadedStreetMeshCount))" : "4K Street")
+                         : "4K Off")
+                }
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .foregroundStyle(store.showStreetMesh ? .black : .white.opacity(0.65))
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(store.showStreetMesh ? Color.green : Color.white.opacity(0.12), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .help("Toggle live 4K Multi-View Projective MCP4 street meshes")
 
             Button {
                 store.flyToStreetLevel()
@@ -467,7 +479,7 @@ struct FlyoverContentView: View {
             }
             .buttonStyle(.plain)
 
-            Text("WASD move · E/Space ↑ · Q/C ↓ · Drag look · Scroll glide · Shift 3×")
+            Text("WASD · E/Space ↑ · Q/C ↓ · Drag look · Shift 3×")
                 .font(.system(size: 10))
                 .foregroundStyle(.white.opacity(0.68))
                 .lineLimit(1)
@@ -486,18 +498,19 @@ struct FlyoverContentView: View {
             }
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 12)
         .padding(.vertical, 7)
         .background(.ultraThinMaterial.opacity(0.95), in: Capsule())
         .overlay(Capsule().strokeBorder(.cyan.opacity(0.45), lineWidth: 1))
     }
 
     private var gaussianSplatDrawer: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 9) {
             HStack {
-                Label("Photorealistic 3D Gaussian Splat", systemImage: "sparkles")
+                Label("Street-to-Sky Photorealism", systemImage: "sparkles")
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(.white)
+                    .lineLimit(1)
                 Spacer()
                 Button {
                     store.showSplatPanel = false
@@ -508,66 +521,19 @@ struct FlyoverContentView: View {
                 .buttonStyle(.plain)
             }
 
-            Text("Fuses same-day Apple Look Around street photos (MCP4 + HEIC) with Flyover aerial views into a native Metal 3DGS model you can fly through from sidewalk to bird's-eye.")
-                .font(.system(size: 10))
-                .foregroundStyle(.white.opacity(0.7))
-                .fixedSize(horizontal: false, vertical: true)
-
-            HStack(spacing: 6) {
-                if store.isBakingSplat {
-                    Button {
-                        store.cancelSplatBake()
-                    } label: {
-                        Label("Cancel", systemImage: "stop.fill")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color.red.opacity(0.85), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                } else {
-                    Button {
-                        store.bakePhotorealistic3DGSBlock(highQuality: false)
-                    } label: {
-                        Label("Bake Fast (~40s)", systemImage: "bolt.fill")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.black)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color(red: 0.74, green: 0.56, blue: 1.0), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        store.bakePhotorealistic3DGSBlock(highQuality: true)
-                    } label: {
-                        Label("HQ Ultra", systemImage: "wand.and.stars")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color.white.opacity(0.16), in: Capsule())
-                            .overlay(Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 1))
-                    }
-                    .buttonStyle(.plain)
+            // Instant 4K Multi-View Projective MCP4 Street Mesh (Apple Maps style, zero bake wait!)
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle(isOn: $store.showStreetMesh) {
+                    Text("4K Multi-View Street Mesh (Instant)")
+                        .font(.system(size: 10.5, weight: .semibold))
                 }
-            }
+                .toggleStyle(.switch)
+                .controlSize(.mini)
 
-            if store.isBakingSplat {
-                ProgressView(value: store.splatBakeProgress)
-                    .tint(Color(red: 0.74, green: 0.56, blue: 1.0))
-            }
-
-            if let status = store.splatStatus {
-                Text(status)
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.86))
+                Text("Projects native 2208×1872 Look Around HEIC photos live onto decoded MCP4 3D street geometry (~1s stream) and fades seamlessly into untouched Flyover C3M above 9 m.")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.white.opacity(0.68))
                     .fixedSize(horizontal: false, vertical: true)
-            }
-
-            if store.splatGaussianCount > 0 {
-                Divider().background(.white.opacity(0.15))
 
                 HStack(spacing: 6) {
                     Button {
@@ -575,6 +541,8 @@ struct FlyoverContentView: View {
                     } label: {
                         Label("Fly Street", systemImage: "figure.walk")
                             .font(.system(size: 10.5, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize()
                             .foregroundStyle(.black)
                             .padding(.horizontal, 9)
                             .padding(.vertical, 4.5)
@@ -587,6 +555,8 @@ struct FlyoverContentView: View {
                     } label: {
                         Label("Bird's-Eye", systemImage: "airplane")
                             .font(.system(size: 10.5, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize()
                             .foregroundStyle(.white)
                             .padding(.horizontal, 9)
                             .padding(.vertical, 4.5)
@@ -596,21 +566,101 @@ struct FlyoverContentView: View {
 
                     Spacer()
 
+                    if store.loadedStreetMeshCount > 0 {
+                        Text("\(store.loadedStreetMeshCount) stops")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.green)
+                            .lineLimit(1)
+                    }
+                }
+            }
+
+            Divider().background(.white.opacity(0.15))
+
+            Text("Optional: Street-Corridor 3D Gaussian Splat (.ply)\nSH0 + MCP4 depth & open-sky supervision (keeps bird's-eye Flyover untouched).")
+                .font(.system(size: 9.5))
+                .foregroundStyle(.white.opacity(0.68))
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 6) {
+                if store.isBakingSplat {
                     Button {
-                        store.exportTrainedSplatPLY()
+                        store.cancelSplatBake()
                     } label: {
-                        Label(".ply", systemImage: "square.and.arrow.down")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.9))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4.5)
-                            .background(.white.opacity(0.12), in: Capsule())
+                        Label("Cancel", systemImage: "stop.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize()
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.red.opacity(0.85), in: Capsule())
                     }
                     .buttonStyle(.plain)
-                }
+                } else {
+                    Button {
+                        store.bakePhotorealistic3DGSBlock(highQuality: false)
+                    } label: {
+                        Label("Bake Fast", systemImage: "bolt.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize()
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color(red: 0.74, green: 0.56, blue: 1.0), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
 
+                    Button {
+                        store.bakePhotorealistic3DGSBlock(highQuality: true)
+                    } label: {
+                        Label("HQ Ultra", systemImage: "wand.and.stars")
+                            .font(.system(size: 11, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize()
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.white.opacity(0.16), in: Capsule())
+                            .overlay(Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+
+                    if store.splatGaussianCount > 0 {
+                        Spacer()
+                        Button {
+                            store.exportTrainedSplatPLY()
+                        } label: {
+                            Label(".ply", systemImage: "square.and.arrow.down")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .lineLimit(1)
+                                .fixedSize()
+                                .foregroundStyle(.white.opacity(0.9))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(.white.opacity(0.12), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            if store.isBakingSplat {
+                ProgressView(value: store.splatBakeProgress)
+                    .tint(Color(red: 0.74, green: 0.56, blue: 1.0))
+            }
+
+            if let status = store.splatStatus {
+                Text(status)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.86))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if store.splatGaussianCount > 0 {
                 Toggle(isOn: $store.showGaussianSplat) {
-                    Text("Show 3D Gaussian Splats (G)")
+                    Text("Show Street 3D Gaussian Splats (G)")
                         .font(.system(size: 10.5))
                 }
                 .toggleStyle(.switch)
@@ -644,7 +694,7 @@ struct FlyoverContentView: View {
             }
         }
         .padding(12)
-        .frame(width: 300)
+        .frame(width: 308)
         .background(.ultraThinMaterial.opacity(0.95), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
