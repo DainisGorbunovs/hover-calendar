@@ -57,8 +57,10 @@ struct LookAroundUniforms {
     var viewParams: SIMD4<Float>
     /// `(splitEnabled, debugSeams, aspect, glideScale)`
     var flags: SIMD4<Float>
-    /// 3D road-plane hover target `(east, north, groundZ, alpha)` in meters relative to camera.
+    /// 3D surface hover target `(east, north, up, alpha)` in meters relative to camera.
     var walkTarget: SIMD4<Float>
+    /// Outward surface normal `(nx, ny, nz, isGroundLike ? 1 : 0)` at `walkTarget`.
+    var walkNormal: SIMD4<Float>
     /// `(discRadiusMeters, hasSnappedStop ? 1 : 0, 0, 0)`
     var walkMeta: SIMD4<Float>
     var slotA: PanoSlotUniforms
@@ -69,7 +71,12 @@ final class LookAroundPanoramaRenderer: NSObject, MTKViewDelegate {
     let device: MTLDevice
     private let commandQueue: MTLCommandQueue
     private let pipelineState: MTLRenderPipelineState
+    private let wireframePipelineState: MTLRenderPipelineState
     private let placeholderTexture: MTLTexture
+
+    private var wireframeBuffer: MTLBuffer?
+    private var wireframeVertexCount: Int = 0
+    private var wireframeMeshPanoId: UInt64 = 0
 
     var camera = LookAroundCamera()
     var primarySlot: LoadedPanoSlot?
@@ -85,7 +92,9 @@ final class LookAroundPanoramaRenderer: NSObject, MTKViewDelegate {
     var splitPosition: Float = 0.5
     /// Highlights asymmetric cubemap face boundaries & colors for geometric inspection.
     var debugSeams: Bool = false
-    /// Active 3D road-surface hover disc target.
+    /// Renders the decoded MCP4 Edgebreaker 3D depth mesh wireframe directly over the panorama.
+    var showDepthMesh: Bool = false
+    /// Active 3D surface hover disc target.
     var walkHoverTarget: WalkHoverTarget?
 
     /// Called before each VSync frame to advance smooth inertia / glide cross-fade animations.
@@ -104,7 +113,9 @@ final class LookAroundPanoramaRenderer: NSObject, MTKViewDelegate {
             let library = try device.makeLibrary(source: Self.metalShaderSource, options: nil)
             guard
                 let vertexFn = library.makeFunction(name: "lookaround_vertex"),
-                let fragmentFn = library.makeFunction(name: "lookaround_fragment")
+                let fragmentFn = library.makeFunction(name: "lookaround_fragment"),
+                let wireVertFn = library.makeFunction(name: "mesh_wire_vertex"),
+                let wireFragFn = library.makeFunction(name: "mesh_wire_fragment")
             else {
                 return nil
             }
@@ -113,6 +124,20 @@ final class LookAroundPanoramaRenderer: NSObject, MTKViewDelegate {
             desc.fragmentFunction = fragmentFn
             desc.colorAttachments[0].pixelFormat = .bgra8Unorm_srgb
             self.pipelineState = try device.makeRenderPipelineState(descriptor: desc)
+
+            let wireDesc = MTLRenderPipelineDescriptor()
+            wireDesc.vertexFunction = wireVertFn
+            wireDesc.fragmentFunction = wireFragFn
+            let att = wireDesc.colorAttachments[0]!
+            att.pixelFormat = .bgra8Unorm_srgb
+            att.isBlendingEnabled = true
+            att.rgbBlendOperation = .add
+            att.alphaBlendOperation = .add
+            att.sourceRGBBlendFactor = .sourceAlpha
+            att.destinationRGBBlendFactor = .oneMinusSourceAlpha
+            att.sourceAlphaBlendFactor = .one
+            att.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+            self.wireframePipelineState = try device.makeRenderPipelineState(descriptor: wireDesc)
         } catch {
             NSLog("LookAroundPanoramaRenderer shader compile error: \(error)")
             return nil
@@ -306,6 +331,60 @@ final class LookAroundPanoramaRenderer: NSObject, MTKViewDelegate {
         return CGImageDestinationFinalize(dest)
     }
 
+    /// Upload deduplicated 3D triangle edges from the decoded `MCP4` mesh into a Metal line buffer.
+    func updateDepthMesh(_ mesh: LookAroundDepthMesh?) {
+        guard let mesh else {
+            wireframeBuffer = nil
+            wireframeVertexCount = 0
+            wireframeMeshPanoId = 0
+            return
+        }
+        if wireframeMeshPanoId == mesh.panoId && wireframeBuffer != nil {
+            return
+        }
+        let positions = mesh.positions
+        let indices = mesh.worldTriIndices
+        var seenEdges = Set<UInt64>()
+        seenEdges.reserveCapacity(indices.count)
+        var lineVerts: [SIMD4<Float>] = []
+        lineVerts.reserveCapacity(indices.count * 2)
+
+        @inline(__always)
+        func emitEdge(_ a: UInt32, _ b: UInt32) {
+            let lo = min(a, b)
+            let hi = max(a, b)
+            let key = (UInt64(lo) << 32) | UInt64(hi)
+            guard seenEdges.insert(key).inserted else { return }
+            let pa = positions[Int(a)]
+            let pb = positions[Int(b)]
+            lineVerts.append(SIMD4<Float>(pa.x, pa.y, pa.z, simd_length(pa)))
+            lineVerts.append(SIMD4<Float>(pb.x, pb.y, pb.z, simd_length(pb)))
+        }
+
+        var i = 0
+        while i + 2 < indices.count {
+            let a = indices[i]
+            let b = indices[i + 1]
+            let c = indices[i + 2]
+            i += 3
+            emitEdge(a, b)
+            emitEdge(b, c)
+            emitEdge(c, a)
+        }
+
+        wireframeMeshPanoId = mesh.panoId
+        wireframeVertexCount = lineVerts.count
+        if lineVerts.isEmpty {
+            wireframeBuffer = nil
+        } else {
+            wireframeBuffer = device.makeBuffer(
+                bytes: lineVerts,
+                length: lineVerts.count * MemoryLayout<SIMD4<Float>>.stride,
+                options: .storageModeShared
+            )
+        }
+    }
+
     private func encodeDraw(
         commandBuffer: MTLCommandBuffer,
         renderPassDescriptor: MTLRenderPassDescriptor,
@@ -326,6 +405,14 @@ final class LookAroundPanoramaRenderer: NSObject, MTKViewDelegate {
             enc.setFragmentTexture(texB, index: 6 + i)
         }
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+
+        if showDepthMesh, let wireBuf = wireframeBuffer, wireframeVertexCount >= 2 {
+            enc.setRenderPipelineState(wireframePipelineState)
+            enc.setVertexBuffer(wireBuf, offset: 0, index: 0)
+            enc.setVertexBytes(&uniforms, length: MemoryLayout<LookAroundUniforms>.stride, index: 1)
+            enc.drawPrimitives(type: .line, vertexStart: 0, vertexCount: wireframeVertexCount)
+        }
+
         enc.endEncoding()
     }
 
@@ -361,13 +448,23 @@ final class LookAroundPanoramaRenderer: NSObject, MTKViewDelegate {
         let blend: Float = (secondarySlot != nil) ? crossFade : 0.0
 
         let walkVec: SIMD4<Float>
+        let walkNormal: SIMD4<Float>
         let walkMeta: SIMD4<Float>
         if let hover = walkHoverTarget, !splitCompare {
-            let r = Float(min(max(0.58 + hover.hitDistanceMeters * 0.028, 0.65), 2.85))
+            let r = hover.isGroundLike
+                ? Float(min(max(0.55 + hover.hitDistanceMeters * 0.026, 0.62), 2.85))
+                : Float(min(max(0.32 + hover.hitDistanceMeters * 0.022, 0.36), 2.20))
             walkVec = SIMD4<Float>(hover.enuOffset.x, hover.enuOffset.y, hover.enuOffset.z, 1.0)
+            walkNormal = SIMD4<Float>(
+                hover.normalEnu.x,
+                hover.normalEnu.y,
+                hover.normalEnu.z,
+                hover.isGroundLike ? 1.0 : 0.0
+            )
             walkMeta = SIMD4<Float>(r, hover.stop != nil ? 1.0 : 0.0, 0, 0)
         } else {
             walkVec = SIMD4<Float>(0, 0, -2.65, 0.0)
+            walkNormal = SIMD4<Float>(0, 0, 1, 1.0)
             walkMeta = SIMD4<Float>(1.0, 0.0, 0, 0)
         }
 
@@ -378,6 +475,7 @@ final class LookAroundPanoramaRenderer: NSObject, MTKViewDelegate {
             viewParams: SIMD4<Float>(Float(tanHalfH), Float(tanHalfV), splitPosition, blend),
             flags: SIMD4<Float>(useSplit, debugSeams ? 1.0 : 0.0, Float(aspect), glideZoomScale),
             walkTarget: walkVec,
+            walkNormal: walkNormal,
             walkMeta: walkMeta,
             slotA: slotA,
             slotB: slotB
@@ -475,7 +573,8 @@ final class LookAroundPanoramaRenderer: NSObject, MTKViewDelegate {
         float4 camUp;
         float4 viewParams; // (tanHalfH, tanHalfV, splitX, blendFactor)
         float4 flags;      // (splitEnabled, debugSeams, aspect, glideScale)
-        float4 walkTarget; // (east, north, groundZ, alpha)
+        float4 walkTarget; // (east, north, up, alpha)
+        float4 walkNormal; // (nx, ny, nz, isGroundLike)
         float4 walkMeta;   // (discRadiusMeters, snappedStop, 0, 0)
         PanoSlotUniforms slotA;
         PanoSlotUniforms slotB;
@@ -653,22 +752,32 @@ final class LookAroundPanoramaRenderer: NSObject, MTKViewDelegate {
             color = samplePano(u.slotA, rayEnu, a0, a1, a2, a3, a4, a5, linearSampler, debugSeams);
         }
 
-        // Apple Maps-style 3D perspective road-plane hover disc (MuninOverlayRenderLayer).
-        if (u.walkTarget.w > 0.01 && rayEnu.z < -0.008) {
-            float t = clamp(u.walkTarget.z / rayEnu.z, 0.5, 260.0);
-            float2 hitXY = rayEnu.xy * t;
-            float d = length(hitXY - u.walkTarget.xy);
-            float r = max(u.walkMeta.x, 0.5);
-            // Compute screen-space derivative before distance branch and clamp to prevent horizon quad spikes.
+        // Apple Maps-style 3D perspective surface hover disc aligned to the real MCP4 surface normal.
+        if (u.walkTarget.w > 0.01) {
+            float3 surfN = normalize(u.walkNormal.xyz);
+            float denom = dot(rayEnu, surfN);
+            float numer = dot(u.walkTarget.xyz, surfN);
+            float safeDenom = (denom < -0.025) ? denom : -1.0;
+            float t = clamp(numer / safeDenom, 0.5, 280.0);
+            float3 hitP = rayEnu * t;
+            float d = length(hitP - u.walkTarget.xyz);
+            float r = max(u.walkMeta.x, 0.35);
+            // Compute screen-space derivative unconditionally before range branch to prevent quad spikes.
             float aa = clamp(fwidth(d) * 1.25, r * 0.035, r * 0.22);
-            if (t > 1.2 && t < 220.0 && d < r * 2.2) {
-                float fill = (1.0 - smoothstep(r - aa, r + aa, d)) * 0.24;
+            if (denom < -0.025 && numer < -0.1 && t > 0.8 && t < 260.0 && d < r * 2.2) {
+                bool isGround = u.walkNormal.w > 0.5;
+                float fill = (1.0 - smoothstep(r - aa, r + aa, d)) * (isGround ? 0.24 : 0.13);
                 float ringWidth = max(r * 0.11, aa * 1.35);
-                float ring = (1.0 - smoothstep(ringWidth * 0.5, ringWidth + aa, abs(d - r))) * 0.88;
-                float centerDot = (1.0 - smoothstep(r * 0.16, r * 0.16 + aa, d)) * 0.45;
-                float shadow = (1.0 - smoothstep(ringWidth * 0.8, ringWidth * 2.2 + aa, abs(d - r))) * 0.28;
+                float ring = (1.0 - smoothstep(ringWidth * 0.5, ringWidth + aa, abs(d - r)))
+                    * (isGround ? 0.88 : 0.72);
+                float centerDot = (1.0 - smoothstep(r * 0.16, r * 0.16 + aa, d))
+                    * (isGround ? 0.45 : 0.35);
+                float shadow = (1.0 - smoothstep(ringWidth * 0.8, ringWidth * 2.2 + aa, abs(d - r)))
+                    * (isGround ? 0.28 : 0.20);
 
-                float3 tint = (u.walkMeta.y > 0.5) ? float3(1.0, 1.0, 1.0) : float3(0.45, 0.88, 1.0);
+                float3 tint = isGround
+                    ? ((u.walkMeta.y > 0.5) ? float3(1.0, 1.0, 1.0) : float3(0.45, 0.88, 1.0))
+                    : float3(0.42, 0.90, 1.0);
                 color = mix(color, float3(0.0, 0.0, 0.0), shadow * u.walkTarget.w);
                 float overlayAlpha = clamp((fill + ring + centerDot) * u.walkTarget.w, 0.0, 0.92);
                 color = mix(color, tint, overlayAlpha);
@@ -676,6 +785,47 @@ final class LookAroundPanoramaRenderer: NSObject, MTKViewDelegate {
         }
 
         return float4(color, 1.0);
+    }
+
+    struct WireVertexOut {
+        float4 position [[position]];
+        float rangeMeters;
+    };
+
+    vertex WireVertexOut mesh_wire_vertex(
+        uint vid [[vertex_id]],
+        const device float4 *verts [[buffer(0)]],
+        constant LookAroundUniforms &u [[buffer(1)]]
+    ) {
+        float4 v = verts[vid];
+        float3 p = v.xyz;
+        float z = dot(p, u.camFwd.xyz);
+        float x = dot(p, u.camRight.xyz);
+        float y = dot(p, u.camUp.xyz);
+
+        const float nearP = 0.25;
+        const float farP = 420.0;
+        WireVertexOut out;
+        out.position = float4(
+            x / max(u.viewParams.x, 1e-4),
+            y / max(u.viewParams.y, 1e-4),
+            (z - nearP) * (farP / (farP - nearP)),
+            z
+        );
+        out.rangeMeters = v.w;
+        return out;
+    }
+
+    fragment float4 mesh_wire_fragment(WireVertexOut in [[stage_in]]) {
+        float r = in.rangeMeters;
+        float3 cNear = float3(0.22, 0.92, 1.00);   // 2–12 m: road & curbs
+        float3 cMid  = float3(0.30, 0.94, 0.62);   // 12–45 m: building facades
+        float3 cFar  = float3(1.00, 0.72, 0.28);   // 45–180 m: distant skyline
+        float3 col = (r < 28.0)
+            ? mix(cNear, cMid, clamp((r - 3.0) / 25.0, 0.0, 1.0))
+            : mix(cMid, cFar, clamp((r - 28.0) / 90.0, 0.0, 1.0));
+        float alpha = mix(0.68, 0.26, clamp((r - 6.0) / 140.0, 0.0, 1.0));
+        return float4(col, alpha);
     }
     """
 }

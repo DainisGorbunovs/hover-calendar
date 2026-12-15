@@ -54,6 +54,12 @@ struct LookAroundApp: App {
                 Button("Toggle Split Time Travel") { store.toggleSplitCompare() }
                     .keyboardShortcut("t", modifiers: [.command])
                     .disabled(store.availableEras.count < 2)
+                Button("Toggle 3D Depth Mesh") { store.showDepthMesh.toggle() }
+                    .keyboardShortcut("g", modifiers: [.command])
+                    .disabled(store.activeMesh == nil)
+                Button("Export 3D Mesh (.obj + .ply)…") { store.exportActiveMesh() }
+                    .keyboardShortcut("e", modifiers: [.command])
+                    .disabled(store.activeMesh == nil || store.isExportingMesh)
                 Button("Toggle Asymmetric Rig Seams") { store.debugSeams.toggle() }
                     .keyboardShortcut("d", modifiers: [.command, .shift])
                 Button("Toggle Coverage Map") { store.showMapSidebar.toggle() }
@@ -124,10 +130,14 @@ struct LookAroundRootView: View {
 
                 if let dist = store.hoverDistanceMeters, !store.splitCompareEnabled {
                     HStack(spacing: 6) {
-                        Image(systemName: "figure.walk")
+                        Image(systemName: store.hoverIsGround ? "figure.walk" : "scope")
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(Color.cyan)
-                        Text(String(format: "Click road to move · %.0f m", dist))
+                        Text(
+                            store.hoverIsGround
+                                ? String(format: "Click road to move · %.1f m", dist)
+                                : String(format: "3D surface · %.1f m", dist)
+                        )
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(.white.opacity(0.95))
                     }
@@ -136,6 +146,21 @@ struct LookAroundRootView: View {
                     .smokedGlass(Capsule())
                     .padding(.bottom, 8)
                     .allowsHitTesting(false)
+                }
+
+                if let notice = store.exportNotice {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color(red: 0.35, green: 0.94, blue: 0.62))
+                        Text(notice)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.white)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .smokedGlass(Capsule(), stroke: Color(red: 0.35, green: 0.94, blue: 0.62).opacity(0.75))
+                    .padding(.bottom, 8)
                 }
 
                 if let err = store.errorMessage {
@@ -173,6 +198,11 @@ struct LookAroundRootView: View {
                                     Text(String(format: "%.0f m", alt))
                                         .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                                         .foregroundStyle(Color.cyan.opacity(0.9))
+                                }
+                                if let mesh = store.activeMesh {
+                                    Text(String(format: "%.1fk △", Double(mesh.triangleCount) / 1000.0))
+                                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                        .foregroundStyle(Color(red: 0.35, green: 0.94, blue: 0.62).opacity(0.92))
                                 }
                             }
                             Text("Tile \(stop.tileKey) · \(stop.fullDateLabel) · #\(stop.imdataId)")
@@ -320,6 +350,47 @@ struct LookAroundRootView: View {
                 .popover(isPresented: $showCoordPopover, arrowEdge: .bottom) {
                     coordinatePopover
                 }
+
+                Button {
+                    store.showDepthMesh.toggle()
+                } label: {
+                    Image(systemName: "point.3.connected.trianglepath.dotted")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(store.showDepthMesh ? Color(red: 0.25, green: 0.94, blue: 0.88) : .white)
+                        .frame(width: 30, height: 30)
+                        .smokedGlass(
+                            Circle(),
+                            stroke: store.showDepthMesh
+                                ? Color(red: 0.25, green: 0.94, blue: 0.88).opacity(0.85)
+                                : .white.opacity(0.18)
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(store.activeMesh == nil)
+                .opacity(store.activeMesh == nil ? 0.45 : 1.0)
+                .help("Overlay decoded MCP4 Edgebreaker 3D depth mesh wireframe (M)")
+
+                Button {
+                    store.exportActiveMesh()
+                } label: {
+                    Group {
+                        if store.isExportingMesh {
+                            ProgressView()
+                                .controlSize(.small)
+                                .scaleEffect(0.72)
+                        } else {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(.white)
+                        }
+                    }
+                    .frame(width: 30, height: 30)
+                    .smokedGlass(Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(store.activeMesh == nil || store.isExportingMesh)
+                .opacity(store.activeMesh == nil ? 0.45 : 1.0)
+                .help("Export decoded 3D mesh (.obj + RGB-colored .ply)")
 
                 Button {
                     store.debugSeams.toggle()

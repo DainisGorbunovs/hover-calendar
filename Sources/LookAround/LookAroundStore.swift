@@ -35,6 +35,7 @@ final class LookAroundStore: ObservableObject {
     @Published var splitCompareEnabled = false
     @Published var splitPosition: Double = 0.5
     @Published var debugSeams = false
+    @Published var showDepthMesh = false
     @Published var showMapSidebar = true
 
     @Published var autoScanCoverage = true {
@@ -60,7 +61,11 @@ final class LookAroundStore: ObservableObject {
 
     @Published var loadedLod: UInt32?
     @Published var activeMeshAlt: Double?
+    @Published var activeMesh: LookAroundDepthMesh?
     @Published var hoverDistanceMeters: Double?
+    @Published var hoverIsGround = true
+    @Published var isExportingMesh = false
+    @Published var exportNotice: String?
     @Published var isLoadingTile = false
     @Published var isLoadingPano = false
     @Published var statusText = "Ready"
@@ -515,7 +520,10 @@ final class LookAroundStore: ObservableObject {
         activeStop = stop
         activeMeshCurve = []
         activeMeshAlt = nil
+        activeMesh = nil
+        renderer.updateDepthMesh(nil)
         hoverDistanceMeters = nil
+        hoverIsGround = true
         renderer.walkHoverTarget = nil
 
         mapFocusCoordinate = stop.coordinate
@@ -552,18 +560,86 @@ final class LookAroundStore: ObservableObject {
         let munin = client
         meshLoadTask?.cancel()
         meshLoadTask = Task {
-            let info = await Task.detached(priority: .utility) {
-                try? munin.fetchPanoMeshInfo(
+            let decoded = await Task.detached(priority: .utility) { () -> (FfiMuninMesh, LookAroundDepthMesh)? in
+                guard let ffiMesh = try? munin.fetchPanoMesh(
                     imdataId: stop.imdataId,
                     buildId: stop.buildId,
                     tileZ: stop.tileZ,
                     tileX: stop.tileX,
                     tileY: stop.tileY
-                )
+                ) else { return nil }
+                return (ffiMesh, LookAroundDepthMesh(ffi: ffiMesh))
             }.value
-            guard !Task.isCancelled, self.activeStop?.imdataId == targetId, let info else { return }
-            self.activeMeshAlt = info.alt
-            self.activeMeshCurve = info.azimuthCurve
+            guard !Task.isCancelled, self.activeStop?.imdataId == targetId, let (ffiMesh, mesh) = decoded else {
+                return
+            }
+            self.activeMeshAlt = ffiMesh.alt
+            self.activeMeshCurve = ffiMesh.azimuthCurve
+            self.activeMesh = mesh
+            self.renderer.updateDepthMesh(mesh)
+            self.mtkView?.syncDiscreteStateFromStore()
+        }
+    }
+
+    func exportActiveMesh() {
+        guard let stop = activeStop else { return }
+        let panel = NSOpenPanel()
+        panel.title = "Export Decoded MCP4 3D Mesh (.obj + RGB .ply)"
+        panel.prompt = "Export Here"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let folder = panel.url else { return }
+
+        isExportingMesh = true
+        exportNotice = nil
+        let munin = client
+        let lod = loadedLod ?? (stop.minLod > 0 ? stop.minLod : 2)
+        let ffiFaces = stop.faces.map {
+            FfiMuninFaceCalibration(
+                index: $0.index,
+                fovSDeg: $0.fovSDeg,
+                fovHDeg: $0.fovHDeg,
+                cyDeg: $0.cyDeg,
+                yawDeg: $0.yawDeg,
+                pitchDeg: $0.pitchDeg,
+                rollDeg: $0.rollDeg
+            )
+        }
+        Task {
+            let res = await Task.detached(priority: .userInitiated) { () -> Result<String, Error> in
+                do {
+                    let plyPath = try munin.exportPanoMesh(
+                        imdataId: stop.imdataId,
+                        buildId: stop.buildId,
+                        tileZ: stop.tileZ,
+                        tileX: stop.tileX,
+                        tileY: stop.tileY,
+                        lod: lod,
+                        faces: ffiFaces,
+                        outDir: folder.path
+                    )
+                    return .success(plyPath)
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            self.isExportingMesh = false
+            switch res {
+            case .success(let plyPath):
+                let name = URL(fileURLWithPath: plyPath).lastPathComponent
+                self.exportNotice = "Exported \(name) + .obj"
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: plyPath)])
+                Task {
+                    try? await Task.sleep(nanoseconds: 4_000_000_000)
+                    if self.exportNotice == "Exported \(name) + .obj" {
+                        self.exportNotice = nil
+                    }
+                }
+            case .failure(let err):
+                self.errorMessage = "Mesh export failed: \(err.localizedDescription)"
+            }
         }
     }
 
@@ -736,32 +812,77 @@ final class LookAroundStore: ObservableObject {
         }
     }
 
-    // MARK: - 3D Road-Plane Raycasting & Click-to-Walk Anywhere on the Street
+    // MARK: - 3D MCP4 Depth-Mesh Raycasting & Click-to-Walk Anywhere on the Street
 
     func resolveWalkTarget(forRayEnu ray: SIMD3<Double>) -> WalkHoverTarget? {
         guard let cur = activeStop else { return nil }
-        guard ray.z < -0.014 && ray.z > -0.94 else { return nil }
 
-        let bearing = Self.headingFromEnu(east: ray.x, north: ray.y)
-        let pitchAlong = cur.pitchDeg * cos((bearing - cur.headingDeg) * .pi / 180.0)
-        let effectiveSlope = tan(max(min(pitchAlong, 6.0), -6.0) * .pi / 180.0)
-        let camHeight = 2.65
-        let denom = max((-ray.z) + hypot(ray.x, ray.y) * effectiveSlope, (-ray.z) * 0.5)
-        guard denom > 0.012 else { return nil }
+        let hitE: Double
+        let hitN: Double
+        let hitU: Double
+        let hitNormal: SIMD3<Float>
+        let hitRange: Double
+        let isGround: Bool
 
-        let t = min(max(camHeight / denom, 2.6), 140.0)
-        let hitE = ray.x * t
-        let hitN = ray.y * t
-        let hitU = ray.z * t
-        let hitDist = hypot(hitE, hitN)
-        guard hitDist >= 2.2 && hitDist <= 145.0 else { return nil }
+        // Prefer true 3D Möller-Trumbore intersection against the decoded MCP4 Edgebreaker mesh.
+        if let mesh = activeMesh, mesh.panoId == cur.imdataId {
+            guard let hit = mesh.raycast(dirEnu: ray, minDistance: 1.0, maxDistance: 240.0) else {
+                return nil
+            }
+            hitE = hit.pointEnu.x
+            hitN = hit.pointEnu.y
+            hitU = hit.pointEnu.z
+            hitNormal = SIMD3<Float>(
+                Float(hit.normalEnu.x),
+                Float(hit.normalEnu.y),
+                Float(hit.normalEnu.z)
+            )
+            hitRange = hit.distanceMeters
+            isGround = hit.isGroundLike
+        } else {
+            // Smooth fallback to the local ground plane during the ~50ms before MCP4 arrives.
+            guard ray.z < -0.014 && ray.z > -0.94 else { return nil }
+            let bearing = Self.headingFromEnu(east: ray.x, north: ray.y)
+            let pitchAlong = cur.pitchDeg * cos((bearing - cur.headingDeg) * .pi / 180.0)
+            let effectiveSlope = tan(max(min(pitchAlong, 6.0), -6.0) * .pi / 180.0)
+            let camHeight = 2.65
+            let denom = max((-ray.z) + hypot(ray.x, ray.y) * effectiveSlope, (-ray.z) * 0.5)
+            guard denom > 0.012 else { return nil }
+            let t = min(max(camHeight / denom, 2.6), 140.0)
+            hitE = ray.x * t
+            hitN = ray.y * t
+            hitU = ray.z * t
+            hitNormal = SIMD3<Float>(0, 0, 1)
+            hitRange = t
+            isGround = true
+        }
 
+        let hitHorizDist = hypot(hitE, hitN)
+        let bearing = Self.headingFromEnu(east: hitE, north: hitN)
         let metersPerDegLat = 111_320.0
         let metersPerDegLon = max(111_320.0 * cos(cur.lat * .pi / 180.0), 1000.0)
         let hitLat = cur.lat + hitN / metersPerDegLat
         let hitLon = cur.lon + hitE / metersPerDegLon
 
-        let snapRadius = max(14.0, hitDist * 0.36)
+        // Non-ground surface (building wall, facade, tree, pole): show true-normal 3D reticle + laser range!
+        if !isGround {
+            guard hitRange >= 1.5 && hitRange <= 220.0 else { return nil }
+            return WalkHoverTarget(
+                stop: nil,
+                lat: hitLat,
+                lon: hitLon,
+                enuOffset: SIMD3<Float>(Float(hitE), Float(hitN), Float(hitU)),
+                normalEnu: hitNormal,
+                isGroundLike: false,
+                hitDistanceMeters: hitRange,
+                distanceMeters: hitRange,
+                bearingDeg: bearing
+            )
+        }
+
+        guard hitHorizDist >= 1.8 && hitHorizDist <= 165.0 else { return nil }
+
+        let snapRadius = max(14.0, hitHorizDist * 0.36)
         var bestSameEra: (LookAroundStop, Double)?
         var bestAnyEra: (LookAroundStop, Double)?
 
@@ -793,7 +914,9 @@ final class LookAroundStore: ObservableObject {
                 lat: snapped.lat,
                 lon: snapped.lon,
                 enuOffset: SIMD3<Float>(Float(hitE), Float(hitN), Float(hitU)),
-                hitDistanceMeters: hitDist,
+                normalEnu: hitNormal,
+                isGroundLike: true,
+                hitDistanceMeters: hitRange,
                 distanceMeters: sDist,
                 bearingDeg: sBrg
             )
@@ -807,16 +930,30 @@ final class LookAroundStore: ObservableObject {
                 lat: hitLat,
                 lon: hitLon,
                 enuOffset: SIMD3<Float>(Float(hitE), Float(hitN), Float(hitU)),
-                hitDistanceMeters: hitDist,
-                distanceMeters: hitDist,
+                normalEnu: hitNormal,
+                isGroundLike: true,
+                hitDistanceMeters: hitRange,
+                distanceMeters: hitRange,
                 bearingDeg: bearing
             )
         }
 
-        return nil
+        // Still show the ground 3D disc even on sidewalks/plazas without a nearby capture stop.
+        return WalkHoverTarget(
+            stop: nil,
+            lat: hitLat,
+            lon: hitLon,
+            enuOffset: SIMD3<Float>(Float(hitE), Float(hitN), Float(hitU)),
+            normalEnu: hitNormal,
+            isGroundLike: true,
+            hitDistanceMeters: hitRange,
+            distanceMeters: hitRange,
+            bearingDeg: bearing
+        )
     }
 
     func walk(to target: WalkHoverTarget) {
+        guard target.isGroundLike else { return }
         stopInertia()
         if let stop = target.stop {
             selectStop(stop, alignHeadingToRig: false, recenterMap: false)
@@ -835,7 +972,8 @@ final class LookAroundStore: ObservableObject {
         }
         guard now - lastHoverSyncTime >= 0.06 else { return }
         lastHoverSyncTime = now
-        hoverDistanceMeters = target?.distanceMeters
+        hoverDistanceMeters = target?.hitDistanceMeters
+        hoverIsGround = target?.isGroundLike ?? true
     }
 
     // MARK: - Street Stepping & Time Travel Analysis
@@ -1100,6 +1238,8 @@ final class LookAroundStore: ObservableObject {
             lat: sutton2026.lat,
             lon: sutton2026.lon,
             enuOffset: SIMD3<Float>(16.0, -3.5, -2.65),
+            normalEnu: SIMD3<Float>(0, 0, 1),
+            isGroundLike: true,
             hitDistanceMeters: 16.4,
             distanceMeters: 16.4,
             bearingDeg: 102.0
@@ -1110,6 +1250,24 @@ final class LookAroundStore: ObservableObject {
             to: outputDir.appendingPathComponent("sutton-2026-wide-walkdisc.png")
         )
         renderer.walkHoverTarget = nil
+
+        if let ffiMesh = try? client.fetchPanoMesh(
+            imdataId: sutton2026.imdataId,
+            buildId: sutton2026.buildId,
+            tileZ: sutton2026.tileZ,
+            tileX: sutton2026.tileX,
+            tileY: sutton2026.tileY
+        ) {
+            let depthMesh = LookAroundDepthMesh(ffi: ffiMesh)
+            renderer.updateDepthMesh(depthMesh)
+            renderer.showDepthMesh = true
+            ok = ok && renderer.renderOffscreenPNG(
+                width: 1440,
+                height: 820,
+                to: outputDir.appendingPathComponent("sutton-2026-3d-wireframe.png")
+            )
+            renderer.showDepthMesh = false
+        }
 
         ok = ok && renderer.renderOffscreenPNG(
             width: 960,

@@ -1324,21 +1324,19 @@ impl LiveMuninClient {
         })
     }
 
-    /// Fetch (or load from local archive / disk cache) and decode the `MCP4` depth metadata
-    /// (`la_data` WGS-84 origin, altitude, 180-azimuth curve) for a panorama.
-    pub fn fetch_pano_mesh_info(
+    fn fetch_pano_mesh_raw(
         &self,
         imdata_id: u64,
         build_id: u64,
         tile_z: u32,
         tile_x: u32,
         tile_y: u32,
-    ) -> Result<Mcp4Pose, String> {
+    ) -> Result<Vec<u8>, String> {
         let roots = self.archive_roots.lock().unwrap().clone();
         let cache_dir = self.cache_dir.clone();
         let http = self.http.clone();
 
-        let bytes = self.runtime.block_on(async move {
+        self.runtime.block_on(async move {
             for root in &roots {
                 let p = root
                     .join(format!("{tile_z}_{tile_x}_{tile_y}"))
@@ -1368,8 +1366,20 @@ impl LiveMuninClient {
                 write_atomic_once(&cache_path, &b);
             }
             Ok(b)
-        })?;
+        })
+    }
 
+    /// Fetch (or load from local archive / disk cache) and decode the `MCP4` depth metadata
+    /// (`la_data` WGS-84 origin, altitude, 180-azimuth curve) for a panorama.
+    pub fn fetch_pano_mesh_info(
+        &self,
+        imdata_id: u64,
+        build_id: u64,
+        tile_z: u32,
+        tile_x: u32,
+        tile_y: u32,
+    ) -> Result<Mcp4Pose, String> {
+        let bytes = self.fetch_pano_mesh_raw(imdata_id, build_id, tile_z, tile_x, tile_y)?;
         #[cfg(target_os = "macos")]
         {
             parse_mcp4_pose(&bytes).ok_or_else(|| "failed to decode MCP4 mesh".to_string())
@@ -1379,6 +1389,57 @@ impl LiveMuninClient {
             let _ = bytes;
             Err("MCP4 LZFSE decoding requires macOS".to_string())
         }
+    }
+
+    /// Fetch (or load from local archive / disk cache) and decode the full 6-face `MCP4`
+    /// `CHNK` Edgebreaker 3D triangle mesh in metric local ENU coordinates.
+    pub fn fetch_pano_mesh(
+        &self,
+        imdata_id: u64,
+        build_id: u64,
+        tile_z: u32,
+        tile_x: u32,
+        tile_y: u32,
+    ) -> Result<crate::mcp4_mesh::Mcp4Mesh, String> {
+        let bytes = self.fetch_pano_mesh_raw(imdata_id, build_id, tile_z, tile_x, tile_y)?;
+        crate::mcp4_mesh::parse_mcp4_mesh(&bytes)
+            .ok_or_else(|| "failed to decode MCP4 Edgebreaker 3D mesh".to_string())
+    }
+
+    /// Export a panorama's decoded `MCP4` 3D mesh as both Wavefront `.obj` and RGB-colored
+    /// `.ply` (vertex colors sampled from the decoded cubemap faces at `lod`) into `out_dir`.
+    /// Returns the written `.ply` path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_pano_mesh_files(
+        &self,
+        imdata_id: u64,
+        build_id: u64,
+        tile_z: u32,
+        tile_x: u32,
+        tile_y: u32,
+        lod: u32,
+        calibrations: &[FaceCalibration],
+        out_dir: &Path,
+    ) -> Result<PathBuf, String> {
+        let mesh = self.fetch_pano_mesh(imdata_id, build_id, tile_z, tile_x, tile_y)?;
+        let decoded_faces = self
+            .fetch_pano_faces(imdata_id, build_id, tile_z, tile_x, tile_y, lod)
+            .ok();
+        let colors = decoded_faces.as_ref().map(|faces| {
+            let refs: Vec<(u32, u32, u32, &[u8])> = faces
+                .iter()
+                .map(|f| (f.face, f.width, f.height, f.rgba_bytes.as_slice()))
+                .collect();
+            mesh.sample_vertex_colors(&refs, calibrations)
+        });
+        std::fs::create_dir_all(out_dir)
+            .map_err(|e| format!("create {}: {e}", out_dir.display()))?;
+        let stem = format!("lookaround_{imdata_id}");
+        let obj_path = out_dir.join(format!("{stem}.obj"));
+        let ply_path = out_dir.join(format!("{stem}.ply"));
+        mesh.write_obj(&obj_path)?;
+        mesh.write_ply(&ply_path, colors.as_deref())?;
+        Ok(ply_path)
     }
 
     fn get_or_fetch_metadata_tile(

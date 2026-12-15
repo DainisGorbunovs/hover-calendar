@@ -551,6 +551,14 @@ struct MeshManifest {
     path: String,
     bytes: usize,
     file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vertices: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    triangles: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    obj: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ply: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -587,6 +595,7 @@ pub struct Options {
     pub pano_ids: Vec<u64>,
     pub lod: Option<u32>,
     pub mesh: bool,
+    pub decode_mesh: Option<PathBuf>,
     pub list: bool,
     pub out: Option<PathBuf>,
     pub ttl: u64,
@@ -603,12 +612,16 @@ pub async fn run(
         pano_ids,
         lod,
         mesh,
+        decode_mesh,
         list,
         out,
         ttl,
         jobs,
     }: Options,
 ) -> Result<()> {
+    if let Some(target) = decode_mesh {
+        return decode_existing_meshes(&target);
+    }
     let (z, tx, ty) = if let Some(spec) = tile.as_deref() {
         let parts: Vec<&str> = spec.split('/').collect();
         if parts.len() != 3 {
@@ -916,11 +929,52 @@ async fn export_pano(
         match fetch_signed(client, &path, ttl).await {
             Ok(data) => {
                 std::fs::write(pano_dir.join("mesh.mcp4"), &data)?;
-                println!("    mesh: {:>9} B (MCP4)", data.len());
+                let mut verts = None;
+                let mut tris = None;
+                let mut obj = None;
+                let mut ply = None;
+                if let Some(decoded) = hover_core::mcp4_mesh::parse_mcp4_mesh(&data) {
+                    let nv = decoded.total_vertices();
+                    let nt = decoded.total_triangles();
+                    verts = Some(nv);
+                    tris = Some(nt);
+                    if decoded.write_obj(&pano_dir.join("mesh.obj")).is_ok() {
+                        obj = Some("mesh.obj".into());
+                    }
+                    let cals: Vec<hover_core::munin::FaceCalibration> = faces
+                        .iter()
+                        .map(|f| hover_core::munin::FaceCalibration {
+                            index: f.index,
+                            fov_s_deg: f.fov_s_deg,
+                            fov_h_deg: f.fov_h_deg,
+                            cy_deg: f.cy_deg,
+                            yaw_deg: f.yaw_deg,
+                            pitch_deg: f.pitch_deg,
+                            roll_deg: f.roll_deg,
+                        })
+                        .collect();
+                    let colors = sample_colors_from_pano_dir(&decoded, &pano_dir, &cals);
+                    if decoded
+                        .write_ply(&pano_dir.join("mesh.ply"), colors.as_deref())
+                        .is_ok()
+                    {
+                        ply = Some("mesh.ply".into());
+                    }
+                    println!(
+                        "    mesh: {:>9} B (MCP4 -> {nv} verts, {nt} tris, mesh.obj + mesh.ply)",
+                        data.len()
+                    );
+                } else {
+                    println!("    mesh: {:>9} B (MCP4)", data.len());
+                }
                 Some(MeshManifest {
                     path,
                     bytes: data.len(),
                     file: "mesh.mcp4".into(),
+                    vertices: verts,
+                    triangles: tris,
+                    obj,
+                    ply,
                 })
             }
             Err(e) => {
@@ -944,4 +998,109 @@ async fn export_pano(
         faces,
         mesh: mesh_manifest,
     })
+}
+
+fn sample_colors_from_pano_dir(
+    mesh: &hover_core::mcp4_mesh::Mcp4Mesh,
+    pano_dir: &Path,
+    cals: &[hover_core::munin::FaceCalibration],
+) -> Option<Vec<[u8; 3]>> {
+    let mut decoded_faces: Vec<(u32, u32, u32, Vec<u8>)> = Vec::new();
+    for f in 0..6u32 {
+        let mut loaded = None;
+        for lod in 1..=7u32 {
+            for ext in ["heic", "jpg"] {
+                let p = pano_dir.join(format!("face{f}_lod{lod}.{ext}"));
+                if let Ok(bytes) = std::fs::read(&p)
+                    && let Some((rgba, w, h)) = hover_core::satellite::decode_jpeg_rgba(&bytes)
+                {
+                    loaded = Some((f, w as u32, h as u32, rgba));
+                    break;
+                }
+            }
+            if loaded.is_some() {
+                break;
+            }
+        }
+        if let Some(img) = loaded {
+            decoded_faces.push(img);
+        }
+    }
+    if decoded_faces.is_empty() {
+        return None;
+    }
+    let fallback_cals: Vec<hover_core::munin::FaceCalibration>;
+    let use_cals = if cals.len() == 6 && cals.iter().all(|c| c.fov_s_deg > 1.0) {
+        cals
+    } else {
+        let high_fov = decoded_faces
+            .iter()
+            .find(|(fi, _, _, _)| *fi == 0)
+            .is_some_and(|(_, _, h, _)| *h >= 1800);
+        fallback_cals = (0..6u32)
+            .map(|f| hover_core::munin::CameraProfile::default_for_face(f, high_fov).into())
+            .collect();
+        &fallback_cals
+    };
+    let refs: Vec<(u32, u32, u32, &[u8])> = decoded_faces
+        .iter()
+        .map(|(f, w, h, b)| (*f, *w, *h, b.as_slice()))
+        .collect();
+    Some(mesh.sample_vertex_colors(&refs, use_cals))
+}
+
+fn decode_existing_meshes(target: &Path) -> Result<()> {
+    let mut files = Vec::new();
+    if target.is_file() {
+        files.push(target.to_path_buf());
+    } else if target.is_dir() {
+        collect_mcp4_files(target, &mut files);
+        files.sort();
+    } else {
+        bail!("path not found: {}", target.display());
+    }
+    if files.is_empty() {
+        bail!("no mesh.mcp4 files found under {}", target.display());
+    }
+    let mut ok = 0usize;
+    for path in &files {
+        let bytes = std::fs::read(path)?;
+        let Some(mesh) = hover_core::mcp4_mesh::parse_mcp4_mesh(&bytes) else {
+            eprintln!("failed to decode {}", path.display());
+            continue;
+        };
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let obj_path = dir.join("mesh.obj");
+        let ply_path = dir.join("mesh.ply");
+        mesh.write_obj(&obj_path).map_err(|e| anyhow!("{e}"))?;
+        let colors = sample_colors_from_pano_dir(&mesh, dir, &[]);
+        mesh.write_ply(&ply_path, colors.as_deref())
+            .map_err(|e| anyhow!("{e}"))?;
+        println!(
+            "decoded {} -> {} verts, {} tris ({}, {}{})",
+            path.display(),
+            mesh.total_vertices(),
+            mesh.total_triangles(),
+            obj_path.file_name().unwrap().to_string_lossy(),
+            ply_path.file_name().unwrap().to_string_lossy(),
+            if colors.is_some() { ", RGB" } else { "" }
+        );
+        ok += 1;
+    }
+    println!("decoded {ok}/{} MCP4 mesh(es)", files.len());
+    Ok(())
+}
+
+fn collect_mcp4_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_mcp4_files(&p, out);
+        } else if p.file_name().and_then(|s| s.to_str()) == Some("mesh.mcp4") {
+            out.push(p);
+        }
+    }
 }

@@ -970,6 +970,23 @@ pub struct FfiMuninMeshInfo {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiMuninMesh {
+    pub pano_id: u64,
+    pub lat: f64,
+    pub lon: f64,
+    pub alt: f64,
+    pub azimuth_curve: Vec<f32>,
+    /// Flat metric ENU vertex positions `[e0, n0, u0, e1, n1, u1, ...]` in meters.
+    pub positions_enu: Vec<f32>,
+    /// Flat triangle vertex indices `[a0, b0, c0, ...]`.
+    pub indices: Vec<u32>,
+    /// Cubemap face index `0..5` per vertex.
+    pub vertex_face_ids: Vec<u32>,
+    pub vertex_count: u32,
+    pub triangle_count: u32,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiMuninDecodedFace {
     pub face: u32,
     pub lod: u32,
@@ -1133,6 +1150,75 @@ impl FfiLiveMuninClient {
                 alt: m.alt,
                 azimuth_curve: m.azimuth_curve,
             })
+            .map_err(|message| HoverFfiError::Runtime { message })
+    }
+
+    pub fn fetch_pano_mesh(
+        &self,
+        imdata_id: u64,
+        build_id: u64,
+        tile_z: u32,
+        tile_x: u32,
+        tile_y: u32,
+    ) -> Result<FfiMuninMesh, HoverFfiError> {
+        self.inner
+            .fetch_pano_mesh(imdata_id, build_id, tile_z, tile_x, tile_y)
+            .map(|m| {
+                let (positions_enu, indices, vertex_face_ids) = m.flattened_enu();
+                let vertex_count = (positions_enu.len() / 3) as u32;
+                let triangle_count = (indices.len() / 3) as u32;
+                FfiMuninMesh {
+                    pano_id: m.pose.pano_id,
+                    lat: m.pose.lat,
+                    lon: m.pose.lon,
+                    alt: m.pose.alt,
+                    azimuth_curve: m.pose.azimuth_curve,
+                    positions_enu,
+                    indices,
+                    vertex_face_ids,
+                    vertex_count,
+                    triangle_count,
+                }
+            })
+            .map_err(|message| HoverFfiError::Runtime { message })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_pano_mesh(
+        &self,
+        imdata_id: u64,
+        build_id: u64,
+        tile_z: u32,
+        tile_x: u32,
+        tile_y: u32,
+        lod: u32,
+        faces: Vec<FfiMuninFaceCalibration>,
+        out_dir: String,
+    ) -> Result<String, HoverFfiError> {
+        let cals: Vec<munin::FaceCalibration> = faces
+            .into_iter()
+            .map(|f| munin::FaceCalibration {
+                index: f.index,
+                fov_s_deg: f.fov_s_deg,
+                fov_h_deg: f.fov_h_deg,
+                cy_deg: f.cy_deg,
+                yaw_deg: f.yaw_deg,
+                pitch_deg: f.pitch_deg,
+                roll_deg: f.roll_deg,
+            })
+            .collect();
+        self.inner
+            .export_pano_mesh_files(
+                imdata_id,
+                build_id,
+                tile_z,
+                tile_x,
+                tile_y,
+                lod,
+                &cals,
+                std::path::Path::new(&out_dir),
+            )
+            .map(|p| p.to_string_lossy().into_owned())
             .map_err(|message| HoverFfiError::Runtime { message })
     }
 }

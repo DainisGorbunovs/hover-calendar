@@ -646,6 +646,7 @@ dependencies = [
  "clap",
  "dirs",
  "flate2",
+ "hover-core",
  "rand 0.8.8",
  "reqwest",
  "serde",

@@ -127,13 +127,17 @@ just munin 17/65466/43670 8                   # 8 stops nearest the tile centre
 just munin-near 51.360616 -0.190938 4 --mesh  # N nearest stops to a coordinate (+ optional --mesh)
 just munin-pano 17/65466/43670 13061436854452084163 --mesh  # pin specific id(s) from a --list run
 just munin-all 17/65466/43670                 # every stop in a z17 tile (--limit 0)
+just munin-mesh tools/look-around             # offline: decode MCP4 Edgebreaker meshes to .obj + RGB .ply
 ```
 
 Options: `--tile z/x/y` or `--lat/--lon` (+ `--zoom`, default 17) selects the
 metadata tile; `--limit N` exports the N nearest capture stops to the query point
 (0 = all); `--pano <imdataId>` (repeatable) pins specific ids from a `--list`
 run; `--lod` overrides the buildTable minimum; `--mesh` also fetches each pano's
-MCP4 3D depth mesh; `--out`, `--ttl`, `--jobs` tune output/TTL/concurrency.
+MCP4 3D depth mesh and decodes its 6-face `CHNK` Edgebreaker triangle meshes
+into metric ENU `mesh.obj` + RGB-colored `mesh.ply`; `--decode-mesh <path>`
+decodes existing `mesh.mcp4` files offline; `--out`, `--ttl`, `--jobs` tune
+output/TTL/concurrency.
 
 Output layout: `tools/look-around/<z>_<x>_<y>/` containing
 
@@ -146,7 +150,9 @@ Output layout: `tools/look-around/<z>_<x>_<y>/` containing
   different `--pano` ids in separate invocations accumulates rather than
   clobbers.
 - `<imdataId>/face<N>_lod<L>.heic` — the original HEIC cubemap faces, plus
-  `.jpg` re-encodes (ImageIO, q 0.92) and `mesh.mcp4` when `--mesh` is set.
+  `.jpg` re-encodes (ImageIO, q 0.92), `mesh.mcp4`, `mesh.obj` (Wavefront ENU
+  meters), and `mesh.ply` (RGB vertex-colored 3D triangle mesh) when `--mesh`
+  is set.
 
 Face dimensions vary by build table: Fetcham's tile is 2208×1648 side faces at
 LOD 2, Sutton's High Street tile is 2208×1872 — read the actual sizes from

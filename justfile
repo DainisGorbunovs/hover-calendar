@@ -85,3 +85,7 @@ munin-pano tile +panos:
 # Export every Look Around stop in a slippy tile (--limit 0; accepts flags like --mesh).
 munin-all tile *args="":
     cargo run --release -p hover-tools -- munin --tile {{tile}} --limit 0 {{args}}
+
+# Offline: decode MCP4 Edgebreaker 3D mesh(es) into Wavefront .obj + RGB-colored .ply.
+munin-mesh path="tools/look-around":
+    cargo run --release -p hover-tools -- munin --decode-mesh {{path}}

@@ -127,6 +127,8 @@ final class InteractiveLookAroundMTKView: MTKView {
         renderer.splitCompare = store.splitCompareEnabled && store.comparisonStop != nil
         renderer.splitPosition = Float(store.splitPosition)
         renderer.debugSeams = store.debugSeams
+        renderer.showDepthMesh = store.showDepthMesh
+        renderer.updateDepthMesh(store.activeMesh)
         if renderer.splitCompare {
             renderer.walkHoverTarget = nil
         }
@@ -169,7 +171,7 @@ final class InteractiveLookAroundMTKView: MTKView {
         let changed = (renderer.walkHoverTarget != target)
         renderer.walkHoverTarget = target
         store.updateHoverHint(target)
-        if target != nil {
+        if target?.isGroundLike == true {
             NSCursor.pointingHand.set()
         } else {
             NSCursor.openHand.set()
@@ -330,6 +332,8 @@ final class InteractiveLookAroundMTKView: MTKView {
             store?.zoomFov(delta: 6.0)
         case 45: // N
             store?.faceNorth()
+        case 46: // M
+            store?.showDepthMesh.toggle()
         case 49: // Space
             store?.toggleSplitCompare()
         default:

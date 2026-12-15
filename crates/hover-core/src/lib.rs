@@ -2,6 +2,7 @@
 
 pub mod globe;
 pub mod holidays;
+pub mod mcp4_mesh;
 pub mod munin;
 pub mod satellite;
 pub mod solar;

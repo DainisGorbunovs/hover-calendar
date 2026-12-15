@@ -68,9 +68,12 @@ enum Command {
         /// Cubemap LOD to fetch (default: the buildTable's minLod — 2 = full-res on 19G82).
         #[arg(long)]
         lod: Option<u32>,
-        /// Also fetch each pano's MCP4 3D depth mesh (m/0).
+        /// Also fetch each pano's MCP4 3D depth mesh (m/0) and decode to .obj + colored .ply.
         #[arg(long)]
         mesh: bool,
+        /// Offline: decode an existing mesh.mcp4 file (or directory of them) to .obj + colored .ply.
+        #[arg(long)]
+        decode_mesh: Option<PathBuf>,
         /// List the tile's capture stops (ranked by distance from --lat/--lon) without downloading.
         #[arg(long)]
         list: bool,
@@ -107,6 +110,7 @@ async fn main() -> Result<()> {
             pano_ids,
             lod,
             mesh,
+            decode_mesh,
             list,
             out,
             ttl,
@@ -120,6 +124,7 @@ async fn main() -> Result<()> {
             pano_ids,
             lod,
             mesh,
+            decode_mesh,
             list,
             out,
             ttl,
