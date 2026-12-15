@@ -48,6 +48,7 @@ final class LookAroundStore: ObservableObject {
     }
     @Published var isScanningCoverage = false
     @Published var mapZoomTooWideForScan = false
+    @Published var mapViewHasNoCoverage = false
     @Published var scanningTileCount = 0
 
     @Published var loadedLod: UInt32?
@@ -185,6 +186,12 @@ final class LookAroundStore: ObservableObject {
         mapZoomToScanToken += 1
     }
 
+    func recenterMapOnActiveStop() {
+        guard let active = activeStop else { return }
+        mapFocusCoordinate = active.coordinate
+        mapRecenterToken += 1
+    }
+
     /// Called by `MKMapViewDelegate.mapView(_:regionDidChangeAnimated:)` whenever the user pans
     /// or zooms the coverage map. Auto-fetches all visible `z=17` `style=57` tiles up to
     /// `maxAutoScanTiles` so every explorable street lights up on the map.
@@ -209,20 +216,26 @@ final class LookAroundStore: ObservableObject {
 
         if total > Self.maxAutoScanTiles || cols > 12 || rows > 12 {
             mapZoomTooWideForScan = true
+            mapViewHasNoCoverage = false
             coverageScanTask?.cancel()
             isScanningCoverage = false
             return
         }
 
         mapZoomTooWideForScan = false
-        guard autoScanCoverage else { return }
+        guard autoScanCoverage else {
+            mapViewHasNoCoverage = false
+            return
+        }
 
         let centerX = Double(x0 + x1) * 0.5
         let centerY = Double(y0 + y1) * 0.5
+        var visibleKeys: [String] = []
         var missing: [(FfiMuninTileCoord, Double)] = []
         for x in x0...x1 {
             for y in y0...y1 {
                 let key = "17/\(x)/\(y)"
+                visibleKeys.append(key)
                 if !scannedTileKeys.contains(key) {
                     let dist = hypot(Double(x) - centerX, Double(y) - centerY)
                     missing.append((FfiMuninTileCoord(z: 17, x: x, y: y), dist))
@@ -231,6 +244,7 @@ final class LookAroundStore: ObservableObject {
         }
         guard !missing.isEmpty else {
             isScanningCoverage = false
+            mapViewHasNoCoverage = visibleKeys.allSatisfy { (tilesByKey[$0]?.isEmpty ?? true) }
             return
         }
 
@@ -245,6 +259,7 @@ final class LookAroundStore: ObservableObject {
             guard !Task.isCancelled else { return }
 
             self.isScanningCoverage = true
+            self.mapViewHasNoCoverage = false
             self.scanningTileCount = coords.count
 
             let loaded = await Task.detached(priority: .utility) {
@@ -258,6 +273,7 @@ final class LookAroundStore: ObservableObject {
             self.mergeTilesBatch(loaded, markScanned: true)
             self.isScanningCoverage = false
             self.scanningTileCount = 0
+            self.mapViewHasNoCoverage = visibleKeys.allSatisfy { (self.tilesByKey[$0]?.isEmpty ?? true) }
         }
     }
 

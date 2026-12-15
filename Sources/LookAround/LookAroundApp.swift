@@ -540,6 +540,19 @@ struct LookAroundRootView: View {
                 }
                 Spacer()
                 Button {
+                    store.recenterMapOnActiveStop()
+                } label: {
+                    Image(systemName: "scope")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.85))
+                        .frame(width: 24, height: 22)
+                        .background(Color.white.opacity(0.08), in: Circle())
+                        .overlay(Circle().strokeBorder(.white.opacity(0.14), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .help("Center map on current panorama")
+
+                Button {
                     store.autoScanCoverage.toggle()
                 } label: {
                     HStack(spacing: 4) {
@@ -613,6 +626,14 @@ struct LookAroundRootView: View {
                     .buttonStyle(.plain)
                     .padding(.top, 10)
                     .help("Zoom into town-center scale to discover all explorable Look Around streets")
+                } else if store.mapViewHasNoCoverage && store.autoScanCoverage {
+                    Text("No Look Around coverage here")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.8))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .smokedGlass(Capsule())
+                        .padding(.top, 10)
                 }
             }
 

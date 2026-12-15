@@ -245,6 +245,7 @@ struct LookAroundMapView: NSViewRepresentable {
         mapView.setRegion(region, animated: false)
         context.coordinator.lastRecenterToken = store.mapRecenterToken
         context.coordinator.lastZoomToScanToken = store.mapZoomToScanToken
+        context.coordinator.lastFollowedStopId = store.activeStop?.imdataId
         return mapView
     }
 
@@ -292,7 +293,10 @@ struct LookAroundMapView: NSViewRepresentable {
                 : span
             let region = MKCoordinateRegion(center: store.mapFocusCoordinate, span: targetSpan)
             mapView.setRegion(region, animated: true)
-        } else if let active = store.activeStop {
+        } else if let active = store.activeStop, coord.lastFollowedStopId != active.imdataId {
+            // Only follow the panorama when the user actually moved to a NEW stop — never snap
+            // back while the user is freely panning/zooming the map to explore the world!
+            coord.lastFollowedStopId = active.imdataId
             let pt = mapView.convert(active.coordinate, toPointTo: mapView)
             let safe = mapView.bounds.insetBy(dx: 34, dy: 34)
             if !safe.isEmpty && !safe.contains(pt) {
@@ -311,6 +315,7 @@ struct LookAroundMapView: NSViewRepresentable {
         var lastZoomToScanToken: Int = -1
         var lastStopsRevision: Int = -1
         var lastCompId: UInt64?
+        var lastFollowedStopId: UInt64?
 
         init(store: LookAroundStore) {
             self.store = store
