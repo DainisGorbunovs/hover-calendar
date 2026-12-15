@@ -1,6 +1,9 @@
+import CoreGraphics
+import CoreVideo
 import Foundation
 import HoverCalendarKit
 import Metal
+import Vision
 import simd
 
 struct GSBakeConfig {
@@ -290,6 +293,9 @@ final class GaussianSplatBaker {
 
                     var targetFloats = [SIMD4<Float>](repeating: .zero, count: w * h)
                     let carPitchSin = sin(Float(-33.0) * .pi / 180.0)
+                    // Run Apple Neural Engine person segmentation on horizontal street views to mask out
+                    // moving pedestrians/crowds (e.g. Westminster Bridge) so they never bake into floaters!
+                    let personMask = spec.pitch < 20.0 ? Self.segmentPeopleMask(rgba: rgba, width: w, height: h) : nil
 
                     rgba.withUnsafeBytes { raw in
                         let bytes = raw.bindMemory(to: UInt8.self)
@@ -302,7 +308,8 @@ final class GaussianSplatBaker {
                                 let r = Float(bytes[pIdx * 4 + 0]) / 255.0
                                 let g = Float(bytes[pIdx * 4 + 1]) / 255.0
                                 let b = Float(bytes[pIdx * 4 + 2]) / 255.0
-                                let valid: Float = (dir.z < carPitchSin) ? 0.0 : 1.0
+                                let isPerson = (personMask != nil && personMask![pIdx] > 96)
+                                let valid: Float = (dir.z < carPitchSin || isPerson) ? 0.0 : 1.0
                                 targetFloats[pIdx] = SIMD4<Float>(r, g, b, valid)
 
                                 if valid > 0.5 && (pIdx % 37 == 0) && dir.z > -0.15 && dir.z < 0.28 {
@@ -749,6 +756,40 @@ final class GaussianSplatBaker {
         if let cg = cgImageFromRgba(Data(rgba), width: width, height: height) {
             try? writeCGImagePNG(cg, to: url)
         }
+    }
+
+    /// Uses macOS built-in Apple Neural Engine `VNGeneratePersonSegmentationRequest` to detect
+    /// pedestrians/crowds in street-level Look Around images (`>96` = person pixel to mask out).
+    private static func segmentPeopleMask(rgba: Data, width: Int, height: Int) -> [UInt8]? {
+        guard let cg = cgImageFromRgba(rgba, width: width, height: height) else { return nil }
+        let req = VNGeneratePersonSegmentationRequest()
+        req.qualityLevel = .fast
+        req.outputPixelFormat = kCVPixelFormatType_OneComponent8
+        let handler = VNImageRequestHandler(cgImage: cg, options: [:])
+        do {
+            try handler.perform([req])
+        } catch {
+            return nil
+        }
+        guard let obs = req.results?.first else { return nil }
+        let pb = obs.pixelBuffer
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        let mw = CVPixelBufferGetWidth(pb)
+        let mh = CVPixelBufferGetHeight(pb)
+        let bpr = CVPixelBufferGetBytesPerRow(pb)
+        guard let base = CVPixelBufferGetBaseAddress(pb)?.assumingMemoryBound(to: UInt8.self),
+              mw > 0, mh > 0 else { return nil }
+
+        var out = [UInt8](repeating: 0, count: width * height)
+        for py in 0..<height {
+            let sy = min(mh - 1, (py * mh) / height)
+            for px in 0..<width {
+                let sx = min(mw - 1, (px * mw) / width)
+                out[py * width + px] = base[sy * bpr + sx]
+            }
+        }
+        return out
     }
 }
 

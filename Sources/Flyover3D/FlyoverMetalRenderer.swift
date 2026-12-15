@@ -468,15 +468,14 @@ fragment SplatCompositeOut splat_composite_fragment(
         return o;
     }
 
-    // Premultiplied foreground 3DGS blended smoothly with Z-depth against Flyover 3D skyline
-    if (sc.a < 0.01 || zCam <= 0.05) {
+    // Premultiplied foreground 3DGS blended cleanly with Z-depth against Flyover 3D skyline
+    // (discard low-alpha wispy floaters so aerial Flyover buildings stay razor-clean!)
+    if (sc.a < 0.28 || zCam <= 0.05) {
         discard_fragment();
     }
     float nearZ = su.meta.y;
     float farZ  = su.meta.z;
-    // Match perspectiveMetal NDC depth: far/(far-near) - (near*far)/((far-near)*zCam)
-    // Slight front bias (-1.5 m) so trained crisp 3DGS street facades cleanly win over coarse Flyover walls
-    float zBiased = max(nearZ + 0.05, zCam - 1.5);
+    float zBiased = max(nearZ + 0.05, zCam - 0.35);
     float ndcZ = (farZ / (farZ - nearZ)) - (nearZ * farZ) / ((farZ - nearZ) * zBiased);
     o.color = float4(sc.rgb * su.meta.x, sc.a * su.meta.x);
     o.depth = clamp(ndcZ, 0.0, 0.9999);

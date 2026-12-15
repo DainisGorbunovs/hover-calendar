@@ -102,41 +102,47 @@ struct FlyoverContentView: View {
 
     private var locationBadge: some View {
         VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 7) {
+            HStack(spacing: 6) {
                 Image(systemName: "building.2.crop.circle.fill")
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(.cyan)
                 Text(store.locationTitle)
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.white)
+                    .lineLimit(1)
                 if store.isLoading {
                     ProgressView()
                         .controlSize(.small)
-                        .scaleEffect(0.75)
-                }
-            }
-
-            HStack(spacing: 8) {
-                Text(String(format: "%.5f°, %.5f°", store.anchorLat, store.anchorLon))
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.82))
-                if let reg = store.activeRegion {
-                    Text("r\(reg.regionId) · v\(reg.version)")
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(.cyan.opacity(0.9))
+                        .scaleEffect(0.7)
                 }
             }
 
             HStack(spacing: 6) {
+                Text(String(format: "%.5f°, %.5f°", store.anchorLat, store.anchorLon))
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.82))
+                    .lineLimit(1)
+                if let reg = store.activeRegion {
+                    Text("r\(reg.regionId)")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.cyan.opacity(0.9))
+                        .lineLimit(1)
+                }
+            }
+
+            HStack(spacing: 5) {
                 Text(store.statusText)
-                    .font(.system(size: 10.5))
+                    .font(.system(size: 10))
                     .foregroundStyle(.white.opacity(0.72))
+                    .lineLimit(1)
                 if store.skyscraperTileCount > 0 {
-                    Text("4D h>0")
-                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    Text("h>0")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
                         .foregroundStyle(.black)
+                        .lineLimit(1)
+                        .fixedSize()
                         .padding(.horizontal, 5)
-                        .padding(.vertical, 1.5)
+                        .padding(.vertical, 1)
                         .background(Color.orange, in: Capsule())
                 }
                 if !store.streetNodes.isEmpty {
@@ -144,12 +150,14 @@ struct FlyoverContentView: View {
                         store.toggleStreetNodesWithNotice()
                     } label: {
                         Text(store.showStreetNodes
-                             ? "\(store.streetNodes.count) street orbs"
-                             : "Orbs hidden (L)")
-                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                             ? "\(store.streetNodes.count) orbs"
+                             : "Orbs off")
+                            .font(.system(size: 9, weight: .semibold, design: .monospaced))
                             .foregroundStyle(store.showStreetNodes ? .cyan : .white.opacity(0.45))
+                            .lineLimit(1)
+                            .fixedSize()
                             .padding(.horizontal, 5)
-                            .padding(.vertical, 1.5)
+                            .padding(.vertical, 1)
                             .background(
                                 store.showStreetNodes ? Color.cyan.opacity(0.18) : Color.white.opacity(0.08),
                                 in: Capsule()
@@ -159,8 +167,9 @@ struct FlyoverContentView: View {
                 }
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .fixedSize(horizontal: true, vertical: false)
         .background(.ultraThinMaterial.opacity(0.92), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -169,13 +178,13 @@ struct FlyoverContentView: View {
     }
 
     // -----------------------------------------------------------------------
-    // Top-right toolbar cluster
+    // Top-right toolbar cluster (strictly single-line pills, zero wrapping!)
     // -----------------------------------------------------------------------
 
     private var controlsCluster: some View {
-        VStack(alignment: .trailing, spacing: 7) {
+        VStack(alignment: .trailing, spacing: 6) {
+            // Row 1: Render modes + compact action icons
             HStack(spacing: 6) {
-                // Render mode segmented pills
                 HStack(spacing: 2) {
                     ForEach(FlyoverRenderMode.allCases) { mode in
                         Button {
@@ -184,8 +193,10 @@ struct FlyoverContentView: View {
                             Text(mode.label)
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(store.renderMode == mode ? .black : .white.opacity(0.88))
+                                .lineLimit(1)
+                                .fixedSize()
                                 .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
+                                .padding(.vertical, 4)
                                 .background(
                                     store.renderMode == mode ? Color.cyan : Color.clear,
                                     in: Capsule()
@@ -196,66 +207,43 @@ struct FlyoverContentView: View {
                     }
                 }
                 .padding(3)
+                .fixedSize()
                 .background(.ultraThinMaterial, in: Capsule())
                 .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 1))
 
-                // 4D Octree height slice filter
                 HStack(spacing: 2) {
-                    ForEach(FlyoverHeightFilter.allCases) { flt in
-                        Button {
-                            store.heightFilter = flt
-                        } label: {
-                            Text(flt.label)
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(store.heightFilter == flt ? .black : .white.opacity(0.85))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 5)
-                                .background(
-                                    store.heightFilter == flt ? Color.orange : Color.clear,
-                                    in: Capsule()
-                                )
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(3)
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 1))
-
-                // Action icon buttons
-                HStack(spacing: 4) {
                     iconButton(
                         systemName: "sparkles",
                         active: store.showSplatPanel || store.isBakingSplat || (store.showGaussianSplat && store.splatGaussianCount > 0),
-                        help: "Photorealistic 3D Gaussian Splatting (Look Around + Flyover GPU Bake & Viewer, G)"
+                        help: "Photorealistic 3D Gaussian Splatting (G)"
                     ) {
                         store.showSplatPanel.toggle()
                     }
                     iconButton(
                         systemName: "paperplane.fill",
                         active: store.freeFlyMode,
-                        help: "Continuous Street-to-Sky Free-Fly Camera (F) — WASD + E/Q + Scroll"
+                        help: "Street-to-Sky Free-Fly Camera (F)"
                     ) {
                         store.toggleFreeFlyMode()
                     }
                     iconButton(
                         systemName: "camera.viewfinder",
                         active: store.showLocatePanel,
-                        help: "6-DoF Locate Photo (Vision + World-XYZ RANSAC PnP)"
+                        help: "6-DoF Locate Photo"
                     ) {
                         store.showLocatePanel.toggle()
                     }
                     iconButton(
                         systemName: "binoculars.fill",
                         active: store.showStreetNodes || store.activeStreetPano != nil,
-                        help: "Toggle Look Around 3D street orbs (L) — click any glowing orb on a road to enter Street View"
+                        help: "Toggle Look Around 3D street orbs (L)"
                     ) {
                         store.toggleStreetNodesWithNotice()
                     }
                     iconButton(
                         systemName: store.autoOrbit ? "pause.circle.fill" : "arrow.triangle.2.circlepath.circle",
                         active: store.autoOrbit,
-                        help: "Toggle cinematic auto-orbit (Space)"
+                        help: "Toggle auto-orbit (Space)"
                     ) {
                         store.autoOrbit.toggle()
                     }
@@ -275,11 +263,12 @@ struct FlyoverContentView: View {
                     }
                 }
                 .padding(3)
+                .fixedSize()
                 .background(.ultraThinMaterial, in: Capsule())
                 .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 1))
             }
 
-            // Detail Zoom & Grid Radius row
+            // Row 2: 3DGS + Street + 4D height slice + compact LOD & Grid pickers
             HStack(spacing: 6) {
                 Button {
                     if store.splatGaussianCount > 0 && !store.isBakingSplat {
@@ -290,10 +279,10 @@ struct FlyoverContentView: View {
                         store.showSplatPanel = true
                     }
                 } label: {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 4) {
                         if store.isBakingSplat {
-                            ProgressView().controlSize(.small).scaleEffect(0.65)
-                            Text(String(format: "Baking 3DGS %.0f%%", store.splatBakeProgress * 100))
+                            ProgressView().controlSize(.small).scaleEffect(0.6)
+                            Text(String(format: "3DGS %.0f%%", store.splatBakeProgress * 100))
                         } else if store.splatGaussianCount > 0 {
                             Image(systemName: "sparkles")
                             Text(String(format: "3DGS · %.1f dB", store.splatPsnrDb))
@@ -303,11 +292,13 @@ struct FlyoverContentView: View {
                         }
                     }
                     .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(store.splatGaussianCount > 0 ? .black : Color(red: 0.78, green: 0.62, blue: 1.0))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4.5)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .foregroundStyle(store.splatGaussianCount > 0 && store.showGaussianSplat ? .black : Color(red: 0.78, green: 0.62, blue: 1.0))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
                     .background(
-                        store.splatGaussianCount > 0
+                        store.splatGaussianCount > 0 && store.showGaussianSplat
                             ? AnyShapeStyle(Color(red: 0.74, green: 0.56, blue: 1.0))
                             : AnyShapeStyle(.ultraThinMaterial),
                         in: Capsule()
@@ -320,22 +311,47 @@ struct FlyoverContentView: View {
                     Button {
                         store.enterNearestStreetNode()
                     } label: {
-                        Label("Drop to Street", systemImage: "figure.walk")
+                        Label("Street", systemImage: "figure.walk")
                             .font(.system(size: 10.5, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize()
                             .foregroundStyle(.cyan)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4.5)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
                             .background(.ultraThinMaterial, in: Capsule())
                             .overlay(Capsule().strokeBorder(.cyan.opacity(0.35), lineWidth: 1))
                     }
                     .buttonStyle(.plain)
                 }
 
-                HStack(spacing: 3) {
-                    Text("LOD")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.6))
-                        .padding(.leading, 6)
+                // 4D Octree height slice filter
+                HStack(spacing: 2) {
+                    ForEach(FlyoverHeightFilter.allCases) { flt in
+                        Button {
+                            store.heightFilter = flt
+                        } label: {
+                            Text(flt.label)
+                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(store.heightFilter == flt ? .black : .white.opacity(0.85))
+                                .lineLimit(1)
+                                .fixedSize()
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3.5)
+                                .background(
+                                    store.heightFilter == flt ? Color.orange : Color.clear,
+                                    in: Capsule()
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(2.5)
+                .fixedSize()
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 1))
+
+                // Compact LOD zoom menu
+                Menu {
                     ForEach([UInt32(15), 16, 17, 18, 19], id: \.self) { z in
                         Button {
                             if store.detailZoom != z {
@@ -343,47 +359,70 @@ struct FlyoverContentView: View {
                                 store.reloadCurrentLocation()
                             }
                         } label: {
-                            Text("z\(z)")
-                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(store.detailZoom == z ? .black : .white.opacity(0.82))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 3.5)
-                                .background(
-                                    store.detailZoom == z ? Color.white : Color.clear,
-                                    in: Capsule()
-                                )
+                            if store.detailZoom == z {
+                                Label("Detail z\(z)", systemImage: "checkmark")
+                            } else {
+                                Text("Detail z\(z)")
+                            }
                         }
-                        .buttonStyle(.plain)
                     }
+                } label: {
+                    HStack(spacing: 3) {
+                        Text("z\(store.detailZoom)")
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8, weight: .bold))
+                            .opacity(0.7)
+                    }
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4.5)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 1))
                 }
-                .padding(3)
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(Capsule().strokeBorder(.white.opacity(0.12), lineWidth: 1))
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("Flyover 3D detail zoom level")
 
-                HStack(spacing: 3) {
-                    ForEach([(UInt32(0), "1×1"), (UInt32(1), "3×3"), (UInt32(2), "5×5")], id: \.0) { rad, lbl in
+                // Compact grid radius menu
+                Menu {
+                    ForEach([(UInt32(0), "1×1 tiles"), (UInt32(1), "3×3 tiles"), (UInt32(2), "5×5 tiles")], id: \.0) { rad, lbl in
                         Button {
                             if store.gridRadius != rad {
                                 store.gridRadius = rad
                                 store.reloadCurrentLocation()
                             }
                         } label: {
-                            Text(lbl)
-                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(store.gridRadius == rad ? .black : .white.opacity(0.82))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 3.5)
-                                .background(
-                                    store.gridRadius == rad ? Color.white : Color.clear,
-                                    in: Capsule()
-                                )
+                            if store.gridRadius == rad {
+                                Label(lbl, systemImage: "checkmark")
+                            } else {
+                                Text(lbl)
+                            }
                         }
-                        .buttonStyle(.plain)
                     }
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(store.gridRadius == 0 ? "1×1" : (store.gridRadius == 1 ? "3×3" : "5×5"))
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8, weight: .bold))
+                            .opacity(0.7)
+                    }
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4.5)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 1))
                 }
-                .padding(3)
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(Capsule().strokeBorder(.white.opacity(0.12), lineWidth: 1))
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("Flyover tile grid radius")
             }
         }
     }
@@ -397,6 +436,8 @@ struct FlyoverContentView: View {
             Label("Street ↔ Sky Free-Fly", systemImage: "paperplane.fill")
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(.cyan)
+                .lineLimit(1)
+                .fixedSize()
 
             Button {
                 store.flyToStreetLevel()
@@ -404,6 +445,8 @@ struct FlyoverContentView: View {
                 Label("Street", systemImage: "figure.walk")
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .fixedSize()
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
                     .background(.white.opacity(0.14), in: Capsule())
@@ -416,6 +459,8 @@ struct FlyoverContentView: View {
                 Label("Bird's-Eye", systemImage: "airplane")
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .fixedSize()
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
                     .background(.white.opacity(0.14), in: Capsule())
@@ -425,6 +470,7 @@ struct FlyoverContentView: View {
             Text("WASD move · E/Space ↑ · Q/C ↓ · Drag look · Scroll glide · Shift 3×")
                 .font(.system(size: 10))
                 .foregroundStyle(.white.opacity(0.68))
+                .lineLimit(1)
 
             Button {
                 store.exitFreeFlyMode()
@@ -432,6 +478,8 @@ struct FlyoverContentView: View {
                 Text("Orbit")
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(.black)
+                    .lineLimit(1)
+                    .fixedSize()
                     .padding(.horizontal, 9)
                     .padding(.vertical, 4)
                     .background(Color.white, in: Capsule())
@@ -615,11 +663,15 @@ struct FlyoverContentView: View {
             Text(store.streetLoadingStatus ?? "Street View")
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(.white)
+                .lineLimit(1)
+                .fixedSize()
 
             HStack(spacing: 6) {
                 Text("3D")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.7))
+                    .lineLimit(1)
+                    .fixedSize()
                 Slider(value: Binding(
                     get: { Double(store.streetOverlayAlpha) },
                     set: { store.streetOverlayAlpha = Float($0) }
@@ -628,6 +680,8 @@ struct FlyoverContentView: View {
                 Text("Look Around")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.cyan)
+                    .lineLimit(1)
+                    .fixedSize()
             }
 
             Button {
@@ -636,6 +690,8 @@ struct FlyoverContentView: View {
                 Text("Back to Sky")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.black)
+                    .lineLimit(1)
+                    .fixedSize()
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
                     .background(Color.white, in: Capsule())
@@ -855,9 +911,9 @@ struct FlyoverContentView: View {
     ) -> some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: 13, weight: .medium))
+                .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(active ? .cyan : .white.opacity(0.88))
-                .frame(width: 26, height: 24)
+                .frame(width: 24, height: 22)
                 .background(active ? Color.white.opacity(0.14) : Color.clear, in: Circle())
         }
         .buttonStyle(.plain)
@@ -876,6 +932,8 @@ struct FlyoverContentView: View {
                             Text(preset.title)
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .foregroundStyle(isSelected ? .black : .white.opacity(0.9))
+                                .lineLimit(1)
+                                .fixedSize()
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
                                 .background(
@@ -899,6 +957,8 @@ struct FlyoverContentView: View {
             Text("F: Free-Fly (Street↔Sky) · G: 3DGS · L: Street Orbs · Drag: Look/Orbit · Scroll: Zoom/Glide · 1–4: Mode · H: h-Slice · Esc: Back")
                 .font(.system(size: 10))
                 .foregroundStyle(.white.opacity(0.58))
+                .lineLimit(1)
+                .truncationMode(.tail)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 3)
                 .background(.black.opacity(0.42), in: Capsule())
