@@ -61,10 +61,15 @@ struct DaylightMapView: View {
 
     private static let textures: Textures? = {
         let bundle = Bundle.main.bundleURL.pathExtension == "app" ? Bundle.main : Bundle.module
-        guard let day = bundle.url(forResource: "EarthDay", withExtension: "jpg", subdirectory: "EarthTextures"),
-              let night = bundle.url(forResource: "EarthNight", withExtension: "jpg", subdirectory: "EarthTextures"),
+        guard let night = bundle.url(forResource: "EarthNight", withExtension: "jpg", subdirectory: "EarthTextures"),
               let cloud = bundle.url(forResource: "EarthClouds", withExtension: "jpg", subdirectory: "EarthTextures")
         else { return nil }
+        // The day side shows Apple's own satellite imagery (style=7 tiles,
+        // stitched by tools/satellite/build-earth-satellite.py); the painted
+        // EarthDay stays as the fallback when the satellite map is missing.
+        let day = bundle.url(forResource: "EarthSatellite", withExtension: "jpg", subdirectory: "EarthTextures")
+            ?? bundle.url(forResource: "EarthDay", withExtension: "jpg", subdirectory: "EarthTextures")
+        guard let day else { return nil }
         return Textures(day: day, night: night, cloud: cloud)
     }()
 

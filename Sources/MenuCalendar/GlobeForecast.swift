@@ -327,7 +327,15 @@ actor GlobeForecasts {
         let reading = citySample.map { sample -> String in
             switch layer {
             case .temperature:
-                return "\(Int(layer.value(at: sample.position).rounded()))°C"
+                let current = "\(Int(layer.value(at: sample.position).rounded()))°C"
+                // Apple's city marker pairs the current temperature with the
+                // day's high–low; match it when the store holds today's hours.
+                if let range = AppleWeatherStore.dailyRange(nearLatitude: city.latitude,
+                                                            longitude: city.longitude),
+                   range.high > range.low {
+                    return "\(current) · \(Int(range.low.rounded()))–\(Int(range.high.rounded()))°"
+                }
+                return current
             case .wind:
                 return "\(Int((layer.value(at: sample.position) / 1.609344).rounded())) mph"
             case .precipitation:

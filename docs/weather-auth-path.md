@@ -209,3 +209,54 @@ so coverage is partial-by-design until the ACL rule is characterised.
 | Reading Weather's on-device CFURLCache / weatherd stores | `Sources/MenuCalendar/WeatherMapCache.swift`, `AppleWeatherStore.swift` |
 | Colour ramps from cached overlay metadata | `Sources/MenuCalendar/WeatherColorScale.swift`, `tools/extract-weather-color-scales.py` |
 | Forecast selection (WeatherKit → live tiles → cache) | `Sources/MenuCalendar/GlobeForecast.swift` |
+
+## 4. Satellite imagery (style=7) — cracked and shipped
+
+The globe's day side now shows Apple's own satellite imagery, fetched from
+the same Maps CDN Apple Maps uses, rather than the painted `EarthDay`
+texture. The pipeline lives in `tools/satellite/build-earth-satellite.py`;
+the output is `Sources/MenuCalendar/EarthTextures/EarthSatellite.jpg`
+(8192×4096 equirectangular, stitched from z=2…5 style=7 tiles).
+
+### The wire format (GeoServices Mode A)
+
+Satellite tiles come from `gspe11-ssl.ls.apple.com/tile`:
+
+```
+/tile?style=7&size=1&scale=2&v=<tileset>&z=&x=&y=&preflight=2&accessKey=<key>
+```
+
+- **`style=7`** is the satellite/hybrid raster product; 256×256 baseline
+  JPEGs, Web Mercator, `scale=2` = @2x.
+- **`v=`** is the tile-set version, served by the dynamic manifest
+  (`gspe35-ssl.ls.apple.com/geo_manifest/dynamic/config`); the captured
+  value for style=7 in iOS 15.6.1 is `10491`. A wrong `v` returns **410**
+  (the server validates it), so it is not optional.
+- **`accessKey`** is GeoServices Mode A (the scheme the maps notebook
+  documents in cells 6–7): `expiry_nonce16_base64(AES-256-CBC(
+  SHA-256(secret ‖ nonce16), IV=0, PKCS7(path+query ‖ expiry ‖ nonce16)))`.
+  The secret pair recovered from `GeoServices` is
+  `4cjLaD4jGRwlQ9U` + `72xIzEBe0vHBmf9`. Unlike the weather-map edge, this
+  gateway **accepted every tile tried** — captured and uncaptured, z=5…15,
+  random worldwide — with no rate limiting observed up to 40 concurrent
+  requests. (The weather-map 401 ACL does not apply here.)
+- No header auth is needed; `User-Agent: 19G82` matches the capture but the
+  gateway did not reject other UAs during probing.
+
+### Stitching
+
+`build-earth-satellite.py` downloads each zoom's full 2^z × 2^(z-1) grid
+(cached under `tools/satellite/tiles/`), paints the finer zooms over the
+coarser ones onto one 2:1 equirectangular canvas (row 0 = north pole),
+fills the polar caps beyond ±85.05° (the slippy grid's limit) with a flat
+ice blue, and writes the JPEG via `sips`. Re-running is incremental —
+existing tiles are kept.
+
+### Wiring into the globe
+
+`DaylightMapView.textures` prefers `EarthSatellite.jpg` for the day side
+and falls back to the painted `EarthDay.jpg` when it is missing;
+`EarthMapRenderer` (the CPU fallback) and `tools/render-globe.swift` pick
+it up the same way. The Metal shader samples it as lit terrain with the
+existing irradiance/twilight/cloud-shadow treatment, so night lights and
+the cloud shell are unchanged.

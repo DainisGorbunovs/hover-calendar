@@ -93,6 +93,51 @@ enum AppleWeatherStore {
         return best?.id
     }
 
+    /// The day's high and low temperature in °C — the range Apple's own city
+    /// marker shows ("8–12°") — taken from the hourly forecast the store holds
+    /// for the tracked place nearest the coordinate. Returns nil when Weather
+    /// does not track anywhere close, or the day's hours are not in the store.
+    static func dailyRange(nearLatitude latitude: Double, longitude: Double,
+                           day: Date = .now) -> (low: Double, high: Double)? {
+        var database: OpaquePointer?
+        let uri = "file:\(url.path)?mode=ro"
+        guard sqlite3_open_v2(uri, &database, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK
+        else {
+            sqlite3_close(database)
+            return nil
+        }
+        defer { sqlite3_close(database) }
+        sqlite3_busy_timeout(database, 250)
+
+        guard let place = nearestPlace(in: database, latitude: latitude, longitude: longitude)
+        else { return nil }
+
+        // Local midnight to the next local midnight, in the store's epoch seconds.
+        let calendar = Calendar.current
+        let startOfDay = calendar.startOfDay(for: day)
+        guard let endOfDay = calendar.date(byAdding: .day, value: 1, to: startOfDay)
+        else { return nil }
+
+        let query = "select model from hourForecast where id = ? and startsAt >= ? and startsAt < ? order by startsAt"
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(database, query, -1, &statement, nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_text(statement, 1, place, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        sqlite3_bind_double(statement, 2, startOfDay.timeIntervalSince1970)
+        sqlite3_bind_double(statement, 3, endOfDay.timeIntervalSince1970)
+
+        var low: Double?, high: Double?
+        while sqlite3_step(statement) == SQLITE_ROW {
+            guard let bytes = sqlite3_column_blob(statement, 0),
+                  let hour = decode(Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 0))))
+            else { continue }
+            low = min(low ?? hour.temperature, hour.temperature)
+            high = max(high ?? hour.temperature, hour.temperature)
+        }
+        guard let low, let high else { return nil }
+        return (low, high)
+    }
+
     static func decode(_ record: Data) -> Hour? {
         guard record.count == recordLength else { return nil }
         func double(_ offset: Int) -> Double {

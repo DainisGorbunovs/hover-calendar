@@ -23,8 +23,16 @@ enum RenderGlobe {
         let outputDirectory = URL(fileURLWithPath: arguments[2])
         try? FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
 
+        // Prefer the satellite day texture when it is present; fall back to the
+        // painted one so the preview works with either texture set.
+        func dayTexture() -> URL {
+            let satellite = textureDirectory.appendingPathComponent("EarthSatellite.jpg")
+            return FileManager.default.fileExists(atPath: satellite.path)
+                ? satellite : textureDirectory.appendingPathComponent("EarthDay.jpg")
+        }
+
         guard let resources = GlobeMetalRenderer.Resources(
-            dayURL: textureDirectory.appendingPathComponent("EarthDay.jpg"),
+            dayURL: dayTexture(),
             nightURL: textureDirectory.appendingPathComponent("EarthNight.jpg"),
             cloudURL: textureDirectory.appendingPathComponent("EarthClouds.jpg"))
         else {
