@@ -597,7 +597,7 @@ struct LookAroundRootView: View {
                         LazyVStack(spacing: 4) {
                             ForEach(store.nearbyTargets) { target in
                                 Button {
-                                    store.selectStop(target.stop, alignHeadingToRig: false, recenterMap: false, glide: true)
+                                    store.selectStop(target.stop, alignHeadingToRig: false, recenterMap: false)
                                 } label: {
                                     HStack(spacing: 8) {
                                         Circle()

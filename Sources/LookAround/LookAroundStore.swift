@@ -48,12 +48,13 @@ final class LookAroundStore: ObservableObject {
     private var compareLoadTask: Task<Void, Never>?
     private var tileLoadTask: Task<Void, Never>?
 
-    // Smooth inertia + 3D perspective glide cross-fade state (driven on VSync render tick).
+    // Smooth inertia + clean cross-fade state (driven on VSync render tick).
     private var velHeading = 0.0
     private var velPitch = 0.0
     private var crossFadeProgress: Float = 0.0
     private var isCrossFading = false
-    private var isWalkGlide = false
+    /// Outgoing panorama kept rock-steady until the incoming stop's first textures actually arrive.
+    private var pendingFadeFromSlot: LoadedPanoSlot?
 
     private var lastHudSyncTime: CFTimeInterval = 0
     private var lastHoverSyncTime: CFTimeInterval = 0
@@ -186,8 +187,7 @@ final class LookAroundStore: ObservableObject {
                     self.selectStop(
                         nearest,
                         alignHeadingToRig: !keepHeading,
-                        recenterMap: !keepHeading,
-                        glide: keepHeading
+                        recenterMap: !keepHeading
                     )
                 } else {
                     self.errorMessage = "No capture stops found in tile \(tile.z)/\(tile.x)/\(tile.y)."
@@ -262,8 +262,7 @@ final class LookAroundStore: ObservableObject {
         _ stop: LookAroundStop,
         alignHeadingToRig: Bool = false,
         recenterMap: Bool = false,
-        preserveSplitCompare: Bool = false,
-        glide: Bool = false
+        preserveSplitCompare: Bool = false
     ) {
         errorMessage = nil
         let previousSlot = primarySlot
@@ -292,13 +291,12 @@ final class LookAroundStore: ObservableObject {
         recomputeNeighborsAndEras(for: stop)
         enrichTileInBackground(z: stop.tileZ, x: stop.tileX, y: stop.tileY)
 
+        // Hold the outgoing panorama steady (zero premature fade/zoom) until the new stop's
+        // textures actually arrive in `applyLoadedSlot`.
         if !splitCompareEnabled, let prev = previousSlot, prev.stop.imdataId != stop.imdataId {
-            secondarySlot = prev
-            crossFadeProgress = 1.0
-            isCrossFading = true
-            isWalkGlide = glide
-            renderer.secondarySlot = prev
-            renderer.crossFade = 1.0
+            pendingFadeFromSlot = prev
+        } else {
+            pendingFadeFromSlot = nil
         }
 
         loadPanoFaces(for: stop, intoComparisonSlot: false)
@@ -359,8 +357,9 @@ final class LookAroundStore: ObservableObject {
     func loadComparisonStop(_ stop: LookAroundStop) {
         comparisonStop = stop
         isCrossFading = false
-        isWalkGlide = false
+        pendingFadeFromSlot = nil
         crossFadeProgress = 0.0
+        renderer.crossFade = 0.0
         renderer.glideZoomScale = 1.0
         loadPanoFaces(for: stop, intoComparisonSlot: true)
     }
@@ -473,11 +472,24 @@ final class LookAroundStore: ObservableObject {
             mtkView?.syncDiscreteStateFromStore()
         } else {
             guard activeStop?.imdataId == targetId else { return }
+            let isFirstArrivalForStop = (primarySlot?.stop.imdataId != targetId)
             primarySlot = slot
             loadedLod = slot.lod
-            mtkView?.syncDiscreteStateFromStore()
-            if isCrossFading {
+
+            // Trigger a clean 220ms dissolve from the previous stop ONLY on the first arrival
+            // of the new stop; subsequent LOD 7 -> LOD 2 upgrades sharpen seamlessly in place.
+            if isFirstArrivalForStop, !splitCompareEnabled, let outgoing = pendingFadeFromSlot {
+                pendingFadeFromSlot = nil
+                secondarySlot = outgoing
+                crossFadeProgress = 1.0
+                isCrossFading = true
+                renderer.secondarySlot = outgoing
+                renderer.crossFade = 1.0
+                renderer.glideZoomScale = 1.0
+                mtkView?.syncDiscreteStateFromStore()
                 mtkView?.startAnimating()
+            } else {
+                mtkView?.syncDiscreteStateFromStore()
             }
         }
     }
@@ -573,7 +585,7 @@ final class LookAroundStore: ObservableObject {
     func walk(to target: WalkHoverTarget) {
         stopInertia()
         if let stop = target.stop {
-            selectStop(stop, alignHeadingToRig: false, recenterMap: false, glide: true)
+            selectStop(stop, alignHeadingToRig: false, recenterMap: false)
         } else {
             explore(lat: target.lat, lon: target.lon, keepHeading: true)
         }
@@ -632,7 +644,7 @@ final class LookAroundStore: ObservableObject {
         }
 
         if let next = best?.0 {
-            selectStop(next, alignHeadingToRig: false, recenterMap: false, glide: true)
+            selectStop(next, alignHeadingToRig: false, recenterMap: false)
         } else {
             let (nextLat, nextLon) = Self.offsetCoordinate(
                 lat: cur.lat,
@@ -792,29 +804,23 @@ final class LookAroundStore: ObservableObject {
         }
 
         if isCrossFading {
-            let duration: Float = isWalkGlide ? 0.34 : 0.24
+            let duration: Float = 0.22
             crossFadeProgress -= Float(dt) / duration
             if crossFadeProgress <= 0 {
                 crossFadeProgress = 0
                 isCrossFading = false
-                isWalkGlide = false
                 renderer.glideZoomScale = 1.0
                 if !splitCompareEnabled {
                     secondarySlot = nil
                     renderer.secondarySlot = nil
                 }
             } else {
-                // Smooth perspective push-in during street walk glide, relaxing gently on arrival.
-                if isWalkGlide {
-                    let t = 1.0 - crossFadeProgress
-                    let bell = sin(t * .pi)
-                    renderer.glideZoomScale = 1.0 - 0.08 * bell
-                } else {
-                    renderer.glideZoomScale = 1.0
-                }
                 needsMore = true
             }
-            renderer.crossFade = crossFadeProgress
+            // Smoothstep ease-out dissolve with zero artificial zoom bounce.
+            let t = crossFadeProgress
+            renderer.crossFade = t * t * (3.0 - 2.0 * t)
+            renderer.glideZoomScale = 1.0
         }
 
         return needsMore

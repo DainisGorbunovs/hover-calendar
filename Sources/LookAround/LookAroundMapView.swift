@@ -100,7 +100,15 @@ final class LookAroundCameraAnnotation: NSObject, MKAnnotation {
 final class LookAroundCameraAnnotationView: MKAnnotationView {
     private let coneLayer = CAShapeLayer()
     private let pinLayer = CAShapeLayer()
+    private var lastHeadingDeg: Double = 0
     private var lastFovDeg: Double = -1
+
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        let fov = lastFovDeg > 0 ? lastFovDeg : 78
+        lastFovDeg = -1
+        updateCone(headingDeg: lastHeadingDeg, fovDeg: fov)
+    }
 
     override init(annotation: MKAnnotation?, reuseIdentifier: String?) {
         super.init(annotation: annotation, reuseIdentifier: reuseIdentifier)
@@ -136,30 +144,34 @@ final class LookAroundCameraAnnotationView: MKAnnotationView {
     }
 
     func updateCone(headingDeg: Double, fovDeg: Double) {
+        lastHeadingDeg = headingDeg
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
+        let flipped = isFlipped || (layer?.isGeometryFlipped ?? false)
         if abs(fovDeg - lastFovDeg) > 1.0 {
             lastFovDeg = fovDeg
             let halfAngle = CGFloat(min(max(fovDeg * 0.85, 24.0), 105.0) * 0.5 * .pi / 180.0)
             let center = CGPoint(x: 48, y: 48)
             let radius: CGFloat = 42
-            // In macOS non-flipped CALayer (+Y is UP = North = 0°): +pi/2 is North.
+            // MKAnnotationView on macOS uses flipped (+Y down) geometry, so North (up) is -pi/2
+            // and clockwise compass headings are positive angles.
+            let northAngle: CGFloat = flipped ? -.pi / 2 : .pi / 2
             let path = CGMutablePath()
             path.move(to: center)
             path.addArc(
                 center: center,
                 radius: radius,
-                startAngle: .pi / 2 - halfAngle,
-                endAngle: .pi / 2 + halfAngle,
+                startAngle: northAngle - halfAngle,
+                endAngle: northAngle + halfAngle,
                 clockwise: false
             )
             path.closeSubpath()
             coneLayer.path = path
         }
 
-        // Rotate clockwise by headingDeg (negative angle in standard +Y-up CALayer coordinates).
-        let rad = CGFloat(-headingDeg * .pi / 180.0)
+        let rotSign: CGFloat = flipped ? 1.0 : -1.0
+        let rad = CGFloat(headingDeg * .pi / 180.0) * rotSign
         coneLayer.transform = CATransform3DMakeRotation(rad, 0, 0, 1)
         CATransaction.commit()
     }
