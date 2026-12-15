@@ -529,30 +529,92 @@ struct LookAroundRootView: View {
 
     private var mapSidebar: some View {
         VStack(spacing: 0) {
-            HStack {
+            HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Coverage Map")
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(.white)
-                    Text("\(store.allStops.count) stops · \(store.tilesByKey.count) tile(s) · Click anywhere")
+                    Text("\(store.totalStopCount) stops · \(store.tilesByKey.count) tile(s)")
                         .font(.system(size: 10.5))
                         .foregroundStyle(.white.opacity(0.65))
                 }
                 Spacer()
+                Button {
+                    store.autoScanCoverage.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: store.autoScanCoverage ? "antenna.radiowaves.left.and.right" : "antenna.radiowaves.left.and.right.slash")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text("Auto")
+                            .font(.system(size: 10.5, weight: .semibold))
+                    }
+                    .foregroundStyle(store.autoScanCoverage ? Color.cyan : .white.opacity(0.6))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(
+                        store.autoScanCoverage ? Color.cyan.opacity(0.18) : Color.white.opacity(0.08),
+                        in: Capsule()
+                    )
+                    .overlay(
+                        Capsule().strokeBorder(
+                            store.autoScanCoverage ? Color.cyan.opacity(0.65) : .white.opacity(0.14),
+                            lineWidth: 1
+                        )
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("Automatically scan Look Around street coverage as you pan/zoom the map")
+
                 Picker("", selection: $mapStyle) {
                     ForEach(LookAroundMapStyle.allCases) { style in
                         Text(style.rawValue).tag(style)
                     }
                 }
                 .pickerStyle(.segmented)
-                .frame(width: 155)
+                .frame(width: 148)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
             .background(Color.white.opacity(0.04))
 
-            LookAroundMapView(store: store, mapStyle: mapStyle)
-                .frame(minHeight: 280, maxHeight: .infinity)
+            ZStack(alignment: .top) {
+                LookAroundMapView(store: store, mapStyle: mapStyle)
+                    .frame(minHeight: 280, maxHeight: .infinity)
+
+                if store.isScanningCoverage {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.small)
+                            .scaleEffect(0.72)
+                        Text("Scanning \(store.scanningTileCount) tile(s)…")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .smokedGlass(Capsule())
+                    .padding(.top, 10)
+                } else if store.mapZoomTooWideForScan && store.autoScanCoverage {
+                    Button {
+                        store.requestMapZoomToScan()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "plus.magnifyingglass")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(Color.cyan)
+                            Text("Zoom in to scan streets")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(.white)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .smokedGlass(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 10)
+                    .help("Zoom into town-center scale to discover all explorable Look Around streets")
+                }
+            }
 
             HStack(spacing: 12) {
                 legendDot(color: LookAroundStopsOverlayRenderer.color(forYear: 2026), label: "2025–26")

@@ -1127,8 +1127,112 @@ impl LiveMuninClient {
     pub fn load_tile(&self, z: u32, x: u32, y: u32) -> Result<MuninTileData, String> {
         let md = self.get_or_fetch_metadata_tile(z, x, y)?;
         let roots = self.archive_roots.lock().unwrap().clone();
-        let local_ids = self.collect_local_pano_ids(z, x, y, &roots);
+        Ok(self.build_tile_data(z, x, y, &md, &roots))
+    }
 
+    pub fn load_tile_at(&self, lat: f64, lon: f64) -> Result<MuninTileData, String> {
+        let (x, y) = latlon_to_tile(lat, lon, MUNIN_TILE_ZOOM);
+        self.load_tile(MUNIN_TILE_ZOOM, x, y)
+    }
+
+    /// Fetch (or load from memory/disk cache) a batch of `style=57` metadata tiles concurrently.
+    ///
+    /// Returns decoded `MuninTileData` for every tile that has Look Around coverage; empty or
+    /// 404 tiles (parks, rivers, uncovered regions) are silently omitted and cached as empty in
+    /// memory so subsequent map pans never re-query them.
+    pub fn load_tiles_batch(&self, coords: &[(u32, u32, u32)]) -> Vec<MuninTileData> {
+        let roots = self.archive_roots.lock().unwrap().clone();
+        let cache_dir = self.cache_dir.clone();
+        let http = self.http.clone();
+
+        // Filter out already-known empty tiles; reuse already-cached tiles immediately.
+        let mut to_fetch = Vec::new();
+        let mut ready: Vec<(u32, u32, u32, Arc<MetadataTile>)> = Vec::new();
+        {
+            let mem = self.tile_mem_cache.lock().unwrap();
+            for &(z, x, y) in coords {
+                if let Some(entry) = mem.get(&(z, x, y)) {
+                    if !entry.panos.is_empty() {
+                        ready.push((z, x, y, entry.clone()));
+                    }
+                } else {
+                    to_fetch.push((z, x, y));
+                }
+            }
+        }
+
+        if !to_fetch.is_empty() {
+            let fetched: Vec<(u32, u32, u32, Option<MetadataTile>)> =
+                self.runtime.block_on(async move {
+                    let sem = Arc::new(tokio::sync::Semaphore::new(10));
+                    let mut set = tokio::task::JoinSet::new();
+                    for (z, x, y) in to_fetch {
+                        let sem = sem.clone();
+                        let http = http.clone();
+                        let cache_dir = cache_dir.clone();
+                        set.spawn(async move {
+                            let _permit = sem.acquire_owned().await.ok();
+                            let disk_path =
+                                cache_dir.join("tiles").join(format!("{z}_{x}_{y}.pb"));
+                            let raw = if let Ok(bytes) = std::fs::read(&disk_path)
+                                && !bytes.is_empty()
+                            {
+                                Some(bytes)
+                            } else if let Ok(bytes) = fetch_style57_bytes(&http, z, x, y).await {
+                                if !bytes.is_empty() {
+                                    write_atomic_once(&disk_path, &bytes);
+                                    Some(bytes)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            let parsed = raw.and_then(|b| parse_metadata(&b).ok());
+                            (z, x, y, parsed)
+                        });
+                    }
+                    let mut results = Vec::new();
+                    while let Some(res) = set.join_next().await {
+                        if let Ok(item) = res {
+                            results.push(item);
+                        }
+                    }
+                    results
+                });
+
+            let mut mem = self.tile_mem_cache.lock().unwrap();
+            for (z, x, y, parsed) in fetched {
+                match parsed {
+                    Some(md) if !md.panos.is_empty() => {
+                        let arc = Arc::new(md);
+                        mem.insert((z, x, y), arc.clone());
+                        ready.push((z, x, y, arc));
+                    }
+                    _ => {
+                        // Cache negative result in memory so panning back never re-queries.
+                        mem.insert((z, x, y), Arc::new(MetadataTile::default()));
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(ready.len());
+        for (z, x, y, md) in ready {
+            out.push(self.build_tile_data(z, x, y, &md, &roots));
+        }
+        out
+    }
+
+    fn build_tile_data(
+        &self,
+        z: u32,
+        x: u32,
+        y: u32,
+        md: &MetadataTile,
+        roots: &[PathBuf],
+    ) -> MuninTileData {
+        let local_ids = self.collect_local_pano_ids(z, x, y, roots);
         let mut stops = Vec::with_capacity(md.panos.len());
         for p in &md.panos {
             let (lat, lon) = geocode(p.tp_x, p.tp_y, z, x as u64, y as u64);
@@ -1167,12 +1271,7 @@ impl LiveMuninClient {
                 .cmp(&a.timestamp_ms)
                 .then_with(|| a.imdata_id.cmp(&b.imdata_id))
         });
-        Ok(MuninTileData { z, x, y, stops })
-    }
-
-    pub fn load_tile_at(&self, lat: f64, lon: f64) -> Result<MuninTileData, String> {
-        let (x, y) = latlon_to_tile(lat, lon, MUNIN_TILE_ZOOM);
-        self.load_tile(MUNIN_TILE_ZOOM, x, y)
+        MuninTileData { z, x, y, stops }
     }
 
     /// Fetch and decode all 6 cubemap faces for a panorama at `lod` concurrently.
@@ -1284,6 +1383,9 @@ impl LiveMuninClient {
         y: u32,
     ) -> Result<Arc<MetadataTile>, String> {
         if let Some(cached) = self.tile_mem_cache.lock().unwrap().get(&(z, x, y)).cloned() {
+            if cached.panos.is_empty() {
+                return Err(format!("No Look Around coverage in tile {z}/{x}/{y}"));
+            }
             return Ok(cached);
         }
         let disk_path = self.cache_dir.join("tiles").join(format!("{z}_{x}_{y}.pb"));
@@ -1474,6 +1576,9 @@ pub async fn fetch_style57_bytes(
                     raw.to_vec()
                 };
                 return Ok(data);
+            }
+            Ok(resp) if resp.status().as_u16() == 404 || resp.status().as_u16() == 204 => {
+                return Err(format!("No Look Around coverage in tile {z}/{x}/{y}"));
             }
             Ok(resp) => last_err = format!("HTTP {} for style=57 tile {z}/{x}/{y}", resp.status()),
             Err(e) => last_err = e.to_string(),

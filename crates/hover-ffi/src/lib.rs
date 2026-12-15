@@ -1080,6 +1080,15 @@ impl FfiLiveMuninClient {
             .map_err(|message| HoverFfiError::Runtime { message })
     }
 
+    pub fn load_tiles_batch(&self, coords: Vec<FfiMuninTileCoord>) -> Vec<FfiMuninTileData> {
+        let raw: Vec<(u32, u32, u32)> = coords.into_iter().map(|c| (c.z, c.x, c.y)).collect();
+        self.inner
+            .load_tiles_batch(&raw)
+            .into_iter()
+            .map(map_munin_tile)
+            .collect()
+    }
+
     pub fn fetch_pano_faces(
         &self,
         imdata_id: u64,

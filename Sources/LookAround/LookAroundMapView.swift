@@ -34,7 +34,7 @@ final class LookAroundStopsOverlay: NSObject, MKOverlay {
 }
 
 final class LookAroundStopsOverlayRenderer: MKOverlayRenderer {
-    var stops: [LookAroundStop] = []
+    var buckets: [LookAroundTileBucket] = []
     var comparisonStop: LookAroundStop?
 
     static func color(forYear year: Int) -> NSColor {
@@ -49,27 +49,50 @@ final class LookAroundStopsOverlayRenderer: MKOverlayRenderer {
 
     override func draw(_ mapRect: MKMapRect, zoomScale: MKZoomScale, in context: CGContext) {
         let invScale = 1.0 / max(zoomScale, 1e-6)
-        let dotRadius = min(max(3.6 * invScale, 0.5), 140.0)
-        let ringWidth = max(1.3 * invScale, 0.25)
+        // Zoom-adaptive dot size & stride so street-level stops stay crisp AND zoomed-out
+        // discovered neighborhoods remain visible without drawing 50k sub-pixel specks.
+        let screenRadius: CGFloat
+        let stride: Int
+        if zoomScale >= 0.04 {
+            screenRadius = 3.5
+            stride = 1
+        } else if zoomScale >= 0.015 {
+            screenRadius = 2.8
+            stride = 2
+        } else if zoomScale >= 0.005 {
+            screenRadius = 2.4
+            stride = 4
+        } else {
+            screenRadius = 2.2
+            stride = 8
+        }
+        let dotRadius = screenRadius * invScale
+        let ringWidth = max(1.25 * invScale, 0.25)
+        let padRect = mapRect.insetBy(dx: -dotRadius * 4, dy: -dotRadius * 4)
 
-        let padRect = mapRect.insetBy(dx: -dotRadius * 6, dy: -dotRadius * 6)
-        for stop in stops {
-            let mp = MKMapPoint(stop.coordinate)
-            guard padRect.contains(mp) else { continue }
-            let pt = point(for: mp)
-            let rect = CGRect(
-                x: pt.x - dotRadius,
-                y: pt.y - dotRadius,
-                width: dotRadius * 2,
-                height: dotRadius * 2
-            )
-            context.setFillColor(Self.color(forYear: stop.captureYear).cgColor)
-            context.fillEllipse(in: rect)
+        for bucket in buckets {
+            guard bucket.bounds.intersects(padRect) else { continue }
+            let dots = bucket.dots
+            var i = 0
+            while i < dots.count {
+                let d = dots[i]
+                i += stride
+                guard padRect.contains(d.mapPoint) else { continue }
+                let pt = point(for: d.mapPoint)
+                let rect = CGRect(
+                    x: pt.x - dotRadius,
+                    y: pt.y - dotRadius,
+                    width: dotRadius * 2,
+                    height: dotRadius * 2
+                )
+                context.setFillColor(Self.color(forYear: d.year).cgColor)
+                context.fillEllipse(in: rect)
 
-            if stop.hasLocalImagery {
-                context.setStrokeColor(NSColor.white.withAlphaComponent(0.95).cgColor)
-                context.setLineWidth(ringWidth)
-                context.strokeEllipse(in: rect.insetBy(dx: -ringWidth * 0.6, dy: -ringWidth * 0.6))
+                if d.hasLocalImagery && zoomScale >= 0.025 {
+                    context.setStrokeColor(NSColor.white.withAlphaComponent(0.95).cgColor)
+                    context.setLineWidth(ringWidth)
+                    context.strokeEllipse(in: rect.insetBy(dx: -ringWidth * 0.6, dy: -ringWidth * 0.6))
+                }
             }
         }
 
@@ -87,7 +110,7 @@ final class LookAroundStopsOverlayRenderer: MKOverlayRenderer {
 }
 
 /// Lightweight GPU-rotated camera FOV cone + active stop pin annotation (0.01ms rotation,
-/// never triggers CoreGraphics redraws of the 600+ coverage dots).
+/// never triggers CoreGraphics redraws of the coverage dots).
 final class LookAroundCameraAnnotation: NSObject, MKAnnotation {
     dynamic var coordinate: CLLocationCoordinate2D
 
@@ -154,8 +177,6 @@ final class LookAroundCameraAnnotationView: MKAnnotationView {
             let halfAngle = CGFloat(min(max(fovDeg * 0.85, 24.0), 105.0) * 0.5 * .pi / 180.0)
             let center = CGPoint(x: 48, y: 48)
             let radius: CGFloat = 42
-            // MKAnnotationView on macOS uses flipped (+Y down) geometry, so North (up) is -pi/2
-            // and clockwise compass headings are positive angles.
             let northAngle: CGFloat = flipped ? -.pi / 2 : .pi / 2
             let path = CGMutablePath()
             path.move(to: center)
@@ -205,7 +226,6 @@ struct LookAroundMapView: NSViewRepresentable {
         context.coordinator.cameraAnnotation = camPin
         mapView.addAnnotation(camPin)
 
-        // Register direct zero-overhead callback so 120fps panning rotates the FOV cone on GPU!
         store.onLiveCameraHeadingChanged = { [weak coord = context.coordinator] heading, fov in
             coord?.cameraAnnotationView?.updateCone(headingDeg: heading, fovDeg: fov)
         }
@@ -219,11 +239,12 @@ struct LookAroundMapView: NSViewRepresentable {
 
         let region = MKCoordinateRegion(
             center: store.mapFocusCoordinate,
-            latitudinalMeters: 320,
-            longitudinalMeters: 320
+            latitudinalMeters: 520,
+            longitudinalMeters: 520
         )
         mapView.setRegion(region, animated: false)
         context.coordinator.lastRecenterToken = store.mapRecenterToken
+        context.coordinator.lastZoomToScanToken = store.mapZoomToScanToken
         return mapView
     }
 
@@ -234,13 +255,12 @@ struct LookAroundMapView: NSViewRepresentable {
             mapView.mapType = mapStyle.mkMapType
         }
 
-        // Only redraw the static coverage dots when tiles or comparison stop actually changed!
         let compId = store.splitCompareEnabled ? store.comparisonStop?.imdataId : nil
         if coord.lastStopsRevision != store.stopsRevision || coord.lastCompId != compId {
             coord.lastStopsRevision = store.stopsRevision
             coord.lastCompId = compId
             if let r = coord.stopsRenderer {
-                r.stops = store.allStops
+                r.buckets = store.tileBuckets
                 r.comparisonStop = store.splitCompareEnabled ? store.comparisonStop : nil
                 r.setNeedsDisplay()
             }
@@ -256,11 +276,19 @@ struct LookAroundMapView: NSViewRepresentable {
             fovDeg: store.renderer.camera.fovDeg
         )
 
-        if coord.lastRecenterToken != store.mapRecenterToken {
+        if coord.lastZoomToScanToken != store.mapZoomToScanToken {
+            coord.lastZoomToScanToken = store.mapZoomToScanToken
+            let region = MKCoordinateRegion(
+                center: mapView.centerCoordinate,
+                latitudinalMeters: 900,
+                longitudinalMeters: 900
+            )
+            mapView.setRegion(region, animated: true)
+        } else if coord.lastRecenterToken != store.mapRecenterToken {
             coord.lastRecenterToken = store.mapRecenterToken
             let span = mapView.region.span
             let targetSpan = (span.latitudeDelta > 0.015 || span.latitudeDelta < 0.0004)
-                ? MKCoordinateSpan(latitudeDelta: 0.0032, longitudeDelta: 0.0042)
+                ? MKCoordinateSpan(latitudeDelta: 0.0046, longitudeDelta: 0.0056)
                 : span
             let region = MKCoordinateRegion(center: store.mapFocusCoordinate, span: targetSpan)
             mapView.setRegion(region, animated: true)
@@ -280,6 +308,7 @@ struct LookAroundMapView: NSViewRepresentable {
         var cameraAnnotation: LookAroundCameraAnnotation?
         weak var cameraAnnotationView: LookAroundCameraAnnotationView?
         var lastRecenterToken: Int = -1
+        var lastZoomToScanToken: Int = -1
         var lastStopsRevision: Int = -1
         var lastCompId: UInt64?
 
@@ -287,10 +316,29 @@ struct LookAroundMapView: NSViewRepresentable {
             self.store = store
         }
 
+        func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) {
+            let rect = mapView.visibleMapRect
+            guard !rect.isNull && !rect.isEmpty else { return }
+            let nw = MKMapPoint(x: rect.minX, y: rect.minY).coordinate
+            let se = MKMapPoint(x: rect.maxX, y: rect.maxY).coordinate
+            let minLat = min(nw.latitude, se.latitude)
+            let maxLat = max(nw.latitude, se.latitude)
+            let minLon = min(nw.longitude, se.longitude)
+            let maxLon = max(nw.longitude, se.longitude)
+            Task { @MainActor in
+                self.store.handleMapRegionChanged(
+                    minLat: minLat,
+                    maxLat: maxLat,
+                    minLon: minLon,
+                    maxLon: maxLon
+                )
+            }
+        }
+
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
             if let cov = overlay as? LookAroundStopsOverlay {
                 let r = LookAroundStopsOverlayRenderer(overlay: cov)
-                r.stops = store.allStops
+                r.buckets = store.tileBuckets
                 r.comparisonStop = store.splitCompareEnabled ? store.comparisonStop : nil
                 stopsRenderer = r
                 lastStopsRevision = store.stopsRevision
@@ -321,9 +369,11 @@ struct LookAroundMapView: NSViewRepresentable {
             let coord = mapView.convert(clickPt, toCoordinateFrom: mapView)
 
             Task { @MainActor in
+                // Fast O(3x3 tile) stop lookup around clicked coordinate.
+                let candidates = store.stopsNear(coordinate: coord, radiusTiles: 1)
                 var closestStop: LookAroundStop?
                 var closestPx = CGFloat.greatestFiniteMagnitude
-                for stop in store.allStops {
+                for stop in candidates {
                     let pt = mapView.convert(stop.coordinate, toPointTo: mapView)
                     let d = hypot(pt.x - clickPt.x, pt.y - clickPt.y)
                     if d < 14.0 && d < closestPx {
