@@ -71,6 +71,9 @@ enum Command {
         /// Also fetch each pano's MCP4 3D depth mesh (m/0).
         #[arg(long)]
         mesh: bool,
+        /// List the tile's capture stops (ranked by distance from --lat/--lon) without downloading.
+        #[arg(long)]
+        list: bool,
         /// Output directory (defaults to tools/look-around/<z>_<x>_<y>/<imdataId>/).
         #[arg(long)]
         out: Option<PathBuf>,
@@ -104,6 +107,7 @@ async fn main() -> Result<()> {
             pano_ids,
             lod,
             mesh,
+            list,
             out,
             ttl,
             jobs,
@@ -116,6 +120,7 @@ async fn main() -> Result<()> {
             pano_ids,
             lod,
             mesh,
+            list,
             out,
             ttl,
             jobs,

@@ -103,22 +103,54 @@ panos in tile 17/65418/43712 (Fetcham, UK):
 
 ## 3. Usage
 
+A z17 slippy tile is only ~200 × 400 m at UK latitudes, so "everything in
+Sutton" usually means one or two tiles — list first, then export what you want.
+
+**List the capture stops** (metadata tile only, nothing downloaded; ranked by
+distance from the query point):
+
+```sh
+just munin-list 51.360616 -0.190938           # Sutton High Street → tile 17/65466/43670
+just munin-list-tile 17/65466/43670           # or list a slippy tile directly
 ```
-just munin                                   # default tile: Fetcham, UK (17/65418/43712)
-just munin tile=17/65419/43712 limit=8       # a different slippy tile, 8 nearest stops
-cargo run -p hover-tools -- munin --lat 51.288446 --lon -0.323401 --limit 2 --mesh
+
+Each row shows the rank, `imdataId`, geocoded lat/lon, distance from the query
+point and the imagery capture date. Note a street can hold several survey passes
+(Sutton's High Street tile mixes 2019-08 and 2026-04 captures) — the dates tell
+them apart.
+
+**Export**:
+
+```sh
+just munin                                    # default tile: Fetcham, UK (17/65418/43712), 4 stops
+just munin 17/65466/43670 8                   # 8 stops nearest the tile centre
+just munin-near 51.360616 -0.190938 4 --mesh  # N nearest stops to a coordinate (+ optional --mesh)
+just munin-pano 17/65466/43670 13061436854452084163 --mesh  # pin specific id(s) from a --list run
+just munin-all 17/65466/43670                 # every stop in a z17 tile (--limit 0)
 ```
 
 Options: `--tile z/x/y` or `--lat/--lon` (+ `--zoom`, default 17) selects the
-metadata tile; `--limit N` exports the N nearest capture stops (0 = all);
-`--pano <imdataId>` (repeatable) pins specific panos; `--lod` overrides the
-buildTable minimum; `--mesh` also fetches each pano's MCP4 3D depth mesh;
-`--out`, `--ttl`, `--jobs` tune output/TTL/concurrency.
+metadata tile; `--limit N` exports the N nearest capture stops to the query point
+(0 = all); `--pano <imdataId>` (repeatable) pins specific ids from a `--list`
+run; `--lod` overrides the buildTable minimum; `--mesh` also fetches each pano's
+MCP4 3D depth mesh; `--out`, `--ttl`, `--jobs` tune output/TTL/concurrency.
 
-Output layout: `tools/look-around/<z>_<x>_<y>/<imdataId>/face<N>_lod<L>.{heic,jpg}`,
-`mesh.mcp4`, plus a per-tile `exported.json` manifest (geocoded lat/lon,
-imagery timestamp, face dimensions and camera profiles). HEIC faces are decoded
-and re-encoded to JPEG via ImageIO for convenience; the originals are kept.
+Output layout: `tools/look-around/<z>_<x>_<y>/` containing
+
+- `tile.json` — every photoPosition in the tile, geocoded, plus the build tables
+  and camera calibration profiles (rewritten each run; it is a pure dump of the
+  last metadata fetch).
+- `exported.json` — one entry per *exported* pano: imdataId, buildId, imagery
+  timestamp, geocoded lat/lon, raw tilePosition, LOD, per-face dimensions and
+  frustum calibration, mesh byte count. **Merges across runs**, so pinning
+  different `--pano` ids in separate invocations accumulates rather than
+  clobbers.
+- `<imdataId>/face<N>_lod<L>.heic` — the original HEIC cubemap faces, plus
+  `.jpg` re-encodes (ImageIO, q 0.92) and `mesh.mcp4` when `--mesh` is set.
+
+Face dimensions vary by build table: Fetcham's tile is 2208×1648 side faces at
+LOD 2, Sutton's High Street tile is 2208×1872 — read the actual sizes from
+`exported.json` / `tile.json` rather than assuming.
 
 ## 4. Verification status
 

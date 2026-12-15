@@ -29,5 +29,51 @@ colour-scales:
     cargo run --release -p hover-tools -- colour-scales --list
 
 # Fetch Apple Maps Look Around ("Munin") street-view cubemaps for a slippy tile.
-munin tile="17/65418/43712" limit="4":
-    cargo run --release -p hover-tools -- munin --tile {{tile}} --limit {{limit}}
+munin tile="17/65418/43712" limit="4" *args="":
+    cargo run --release -p hover-tools -- munin --tile {{tile}} {{ if limit =~ '^[0-9]+$' { "--limit " + limit } else { limit } }} {{args}}
+
+# List Look Around capture stops near a lat/lon (metadata only, no download).
+munin-list lat lon *args="":
+    cargo run --release -p hover-tools -- munin --list --lat {{lat}} --lon {{lon}} {{args}}
+
+# List Look Around capture stops in a slippy tile (metadata only, no download).
+munin-list-tile tile *args="":
+    cargo run --release -p hover-tools -- munin --list --tile {{tile}} {{args}}
+
+# Export the N nearest Look Around stops around a lat/lon (0 = all; accepts flags like --mesh).
+munin-near lat lon limit="4" *args="":
+    cargo run --release -p hover-tools -- munin --lat {{lat}} --lon {{lon}} {{ if limit =~ '^[0-9]+$' { "--limit " + limit } else { limit } }} {{args}}
+
+# Export specific Look Around panorama ID(s) from a tile (bare IDs and optional flags like --mesh).
+[positional-arguments]
+munin-pano tile +panos:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tile="$1"
+    shift
+    flags=()
+    expect_val=0
+    for arg in "$@"; do
+        if [ "$expect_val" -eq 1 ]; then
+            flags+=("$arg")
+            expect_val=0
+        else
+            case "$arg" in
+                --lod|--out|--ttl|--jobs|--pano|--zoom|--limit|--lat|--lon|--tile)
+                    flags+=("$arg")
+                    expect_val=1
+                    ;;
+                -*)
+                    flags+=("$arg")
+                    ;;
+                *)
+                    flags+=(--pano "$arg")
+                    ;;
+            esac
+        fi
+    done
+    exec cargo run --release -p hover-tools -- munin --tile "$tile" "${flags[@]}"
+
+# Export every Look Around stop in a slippy tile (--limit 0; accepts flags like --mesh).
+munin-all tile *args="":
+    cargo run --release -p hover-tools -- munin --tile {{tile}} --limit 0 {{args}}

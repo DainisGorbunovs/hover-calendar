@@ -29,7 +29,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use flate2::read::GzDecoder;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -527,7 +527,7 @@ fn export_jpeg(_heic: &[u8], _out_path: &Path, _quality: f64) -> Result<Option<(
 // Manifests
 // ---------------------------------------------------------------------------
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct FaceManifest {
     index: u32,
     lod: u32,
@@ -546,14 +546,14 @@ struct FaceManifest {
     roll_deg: f64,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct MeshManifest {
     path: String,
     bytes: usize,
     file: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct PanoManifest {
     imdata_id: u64,
     build_id: u64,
@@ -587,6 +587,7 @@ pub struct Options {
     pub pano_ids: Vec<u64>,
     pub lod: Option<u32>,
     pub mesh: bool,
+    pub list: bool,
     pub out: Option<PathBuf>,
     pub ttl: u64,
     pub jobs: usize,
@@ -602,6 +603,7 @@ pub async fn run(
         pano_ids,
         lod,
         mesh,
+        list,
         out,
         ttl,
         jobs,
@@ -628,7 +630,9 @@ pub async fn run(
         .to_path_buf();
     let out_dir = out.unwrap_or_else(|| repo_root.join("tools/look-around"));
     let tile_dir = out_dir.join(format!("{z}_{tx}_{ty}"));
-    std::fs::create_dir_all(&tile_dir)?;
+    if !list {
+        std::fs::create_dir_all(&tile_dir)?;
+    }
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
@@ -642,6 +646,51 @@ pub async fn run(
         md.build_tables.len(),
         md.cameras.len()
     );
+
+    // `--list` stops here: print the capture stops (ranked by distance from the query point when
+    // one was given) and download nothing.
+    if list {
+        let mut rows: Vec<(Option<f64>, Pano)> = md
+            .panos
+            .iter()
+            .filter(|p| pano_ids.is_empty() || pano_ids.contains(&p.imdata_id))
+            .map(|p| {
+                let dist = match (lat, lon) {
+                    (Some(qlat), Some(qlon)) => {
+                        let (plat, plon) = geocode(p, z, tx as u64, ty as u64);
+                        let dlat = (plat - qlat) * 111_320.0;
+                        let dlon = (plon - qlon) * 111_320.0 * qlat.to_radians().cos();
+                        Some(dlat.hypot(dlon))
+                    }
+                    _ => None,
+                };
+                (dist, p.clone())
+            })
+            .collect();
+        rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let header = format!(
+            "  {:>4}  {:>20}  {:>9}  {:>10}  {:>10}  {}",
+            "#", "imdataId", "lat", "lon", "dist", "imagery"
+        );
+        println!("{header}");
+        for (i, (dist, p)) in rows.iter().enumerate() {
+            let (plat, plon) = geocode(p, z, tx as u64, ty as u64);
+            let dist_s = match dist {
+                Some(d) => format!("{d:>8.0} m"),
+                None => String::new(),
+            };
+            println!(
+                "  {:>4}  {:>20}  {:>9.6}  {:>10.6}  {dist_s}  {}",
+                i + 1,
+                p.imdata_id,
+                plat,
+                plon,
+                iso_timestamp(p.timestamp_ms)
+            );
+        }
+        println!("{} capture stop(s) in tile {z}/{tx}/{ty}", rows.len());
+        return Ok(());
+    }
 
     // Resolve buildId per pano via its buildTableIndex.
     let build_id_of = |p: &Pano| -> u64 {
@@ -755,16 +804,30 @@ pub async fn run(
         }).collect::<Vec<_>>(),
     });
     std::fs::write(tile_dir.join("tile.json"), serde_json::to_string_pretty(&tile_json)?)?;
-    std::fs::write(
-        tile_dir.join("exported.json"),
-        serde_json::to_string_pretty(&manifests)?,
-    )?;
+
+    // Merge into any existing exported.json so repeated runs (e.g. --pano pins across sessions)
+    // accumulate instead of clobbering earlier entries.
+    let manifest_path = tile_dir.join("exported.json");
+    let new_count = manifests.len();
+    let mut merged: Vec<PanoManifest> = std::fs::read_to_string(&manifest_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<PanoManifest>>(&s).ok())
+        .unwrap_or_default();
+    for m in manifests {
+        match merged.iter_mut().position(|e| e.imdata_id == m.imdata_id) {
+            Some(i) => merged[i] = m,
+            None => merged.push(m),
+        }
+    }
+    merged.sort_by_key(|m| m.imdata_id);
+    std::fs::write(&manifest_path, serde_json::to_string_pretty(&merged)?)?;
 
     println!(
-        "wrote {} pano manifest(s) to {} ({} failure(s))",
-        manifests.len(),
+        "wrote {} pano manifest(s) to {} ({} failure(s), {} total in manifest)",
+        new_count,
         tile_dir.display(),
-        failures
+        failures,
+        merged.len()
     );
     Ok(())
 }
