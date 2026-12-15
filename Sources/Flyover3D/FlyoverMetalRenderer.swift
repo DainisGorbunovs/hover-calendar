@@ -521,19 +521,24 @@ fragment MCP4StopOut mcp4_stop_fragment(
     float3 dStop = in.worldPos - u.stopEye.xyz;
     float rStop = length(dStop);
     if (rStop < 0.45) discard_fragment();
+    // Skip capture car's own roof/body directly below the mast while keeping road pavement intact
+    if (length(dStop.xy) < 2.5 && dStop.z < -0.15 && dStop.z > -2.05) discard_fragment();
     float3 rayEnu = dStop / rStop;
-    // Dynamically reject stretched depth-cliff ("rubber-sheet") triangles as camera moves away from
-    // the capture stop, while preserving 100% solid glass/frames when standing near the stop!
+    // Dynamically reject ONLY extreme non-horizontal depth-cliff slivers as camera moves off-axis
+    // NEVER discard horizontal road/sidewalk surfaces (abs(triNorm.z) > 0.45)!
     float camMove = length(u.camEye.xyz - u.stopEye.xyz);
-    float minGrazing = smoothstep(1.2, 4.5, camMove) * 0.24;
+    float minGrazing = smoothstep(1.8, 6.0, camMove) * 0.10;
     if (minGrazing > 0.01) {
         float3 dpdx = dfdx(in.worldPos);
         float3 dpdy = dfdy(in.worldPos);
         float3 cr = cross(dpdx, dpdy);
         float crLen = length(cr);
         if (crLen > 1e-8) {
-            float grazing = abs(dot(cr / crLen, rayEnu));
-            if (grazing < minGrazing) discard_fragment();
+            float3 triNorm = cr / crLen;
+            if (abs(triNorm.z) <= 0.45) {
+                float grazing = abs(dot(triNorm, rayEnu));
+                if (grazing < minGrazing) discard_fragment();
+            }
         }
     }
     float3 rayRig = normalize(float3(
@@ -581,11 +586,11 @@ fragment SplatCompositeOut mcp4_composite_fragment(
     float  zA = depthA.read(px).r;
     bool validA = (cA.a > 0.01 && zA > 0.08 && zA < 1e7);
 
-    float tB = cu.meta.w;
+    float tB = cu.meta.w; // < 0 means no Stop B rendered; >= 0 means Stop B available for blending & hole-fill
     bool validB = false;
     float4 cB = float4(0.0);
     float zB = 1e9;
-    if (tB > 0.01) {
+    if (tB >= 0.0) {
         cB = colorB.read(px);
         zB = depthB.read(px).r;
         validB = (cB.a > 0.01 && zB > 0.08 && zB < 1e7);
@@ -1293,7 +1298,7 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
         width: Int,
         height: Int
     ) -> Float {
-        activeMcp4MixB = 0.0
+        activeMcp4MixB = -1.0
         guard showStreetMesh, activeStreetPano == nil, !splatStandaloneMode, !streetMeshStops.isEmpty else {
             return 0.0
         }
@@ -1378,13 +1383,14 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
         // Always render closest stop cleanly in its own depth pass
         drawSingleStop(stopA.stop, colorTex: cA, depthTex: dA)
 
-        // Render 2nd closest stop ONLY when camera moves meaningfully away from Stop A (>1.2 m)
+        // Always render 2nd closest stop (when within 65 m) so it seamlessly fills Stop A's car-footprint
+        // & corner disocclusions even when tB is near 0, and smoothly cross-fades as you move down the street!
         if ranked.count >= 2 {
             let stopB = ranked[1]
-            let wA: Float = 1.0 / pow(max(stopA.dist, 0.35), 3.0)
-            let wB: Float = 1.0 / pow(max(stopB.dist, 0.35), 3.0)
-            let tB = wB / max(wA + wB, 1e-6)
-            if tB > 0.015 && stopB.horiz <= 65.0 {
+            if stopB.horiz <= 65.0 {
+                let wA: Float = 1.0 / pow(max(stopA.dist, 0.35), 3.0)
+                let wB: Float = 1.0 / pow(max(stopB.dist, 0.35), 3.0)
+                let tB = wB / max(wA + wB, 1e-6)
                 drawSingleStop(stopB.stop, colorTex: cB, depthTex: dB)
                 activeMcp4MixB = tB
             }
