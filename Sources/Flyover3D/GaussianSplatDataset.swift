@@ -117,30 +117,43 @@ final class GaussianSplatBaker {
                 }
             }
 
-            // Pick the newest survey date that has >= 12 well-spaced stops (strong multi-view overlap!)
-            let sortedDates = byDate.keys.sorted(by: >)
-            if let richRecent = sortedDates.first(where: { (byDate[$0]?.count ?? 0) >= 12 }) {
-                chosenDate = richRecent
-            } else if let richest = byDate.max(by: { $0.value.count < $1.value.count })?.key {
-                chosenDate = richest
+            // Evaluate well-spaced corridor stops per survey date so we NEVER accidentally pick a date
+            // that has 15 duplicate stops at one junction and collapses to only 5 spaced stops!
+            func selectCorridor(
+                from group: [(stop: FfiMuninStop, enu: SIMD2<Float>, dist: Float)],
+                spacing: Float
+            ) -> [FfiMuninStop] {
+                guard let seedStop = group.min(by: { $0.dist < $1.dist }) else { return [] }
+                let corridorRanked = group.sorted {
+                    length($0.enu - seedStop.enu) < length($1.enu - seedStop.enu)
+                }
+                var selectedEnus: [SIMD2<Float>] = []
+                var out: [FfiMuninStop] = []
+                for item in corridorRanked {
+                    if selectedEnus.allSatisfy({ length($0 - item.enu) >= spacing }) {
+                        selectedEnus.append(item.enu)
+                        out.append(item.stop)
+                        if out.count >= config.maxStops { break }
+                    }
+                }
+                return out
             }
 
-            if let group = byDate[chosenDate] {
-                // Anchor the tight street cluster around the stop closest to blockCenterEnu so all
-                // chosen stops form ONE contiguous overlapping street corridor!
-                let sortedByDist = group.sorted { $0.dist < $1.dist }
-                if let seedStop = sortedByDist.first {
-                    let corridorRanked = group.sorted {
-                        length($0.enu - seedStop.enu) < length($1.enu - seedStop.enu)
-                    }
-                    var selectedEnus: [SIMD2<Float>] = []
-                    for item in corridorRanked {
-                        if selectedEnus.allSatisfy({ length($0 - item.enu) >= config.stopSpacingM }) {
-                            selectedEnus.append(item.enu)
-                            chosenStops.append(item.stop)
-                            if chosenStops.count >= config.maxStops { break }
-                        }
-                    }
+            let sortedDates = byDate.keys.sorted(by: >)
+            var spacedByDate: [String: [FfiMuninStop]] = [:]
+            for d in sortedDates {
+                if let g = byDate[d] {
+                    spacedByDate[d] = selectCorridor(from: g, spacing: config.stopSpacingM)
+                }
+            }
+            if let richRecent = sortedDates.first(where: { (spacedByDate[$0]?.count ?? 0) >= min(10, config.maxStops) }) {
+                chosenDate = richRecent
+                chosenStops = spacedByDate[richRecent] ?? []
+            } else if let richest = spacedByDate.max(by: { $0.value.count < $1.value.count })?.key {
+                chosenDate = richest
+                chosenStops = spacedByDate[richest] ?? []
+                if chosenStops.count < min(10, config.maxStops), let g = byDate[richest] {
+                    chosenStops = selectCorridor(from: g, spacing: config.stopSpacingM * 0.6)
                 }
             }
         }

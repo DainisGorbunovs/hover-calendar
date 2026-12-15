@@ -297,9 +297,97 @@ struct Flyover3DApp {
         print("[3DGS Test 2] Metal Analytical vs Finite-Difference Gradients: \(gradOk ? "PASS" : "FAIL")\n  \(gradSummary)")
         if !gradOk { exit(1) }
 
-        // 3. Real Vauxhall 4K Multi-View Projective MCP4 Street Mesh + Fixed v2 Street-Corridor 3DGS
+        // 3. Real Vauxhall & Westminster Watertight 4K Projective Re-Texturing on Flyover C3M (+ optional 3DGS)
         MainActor.assumeIsolated {
             let store = FlyoverStore()
+            let streetPresets: [FlyoverPreset] = [
+                FlyoverPreset.curated[0], // Vauxhall
+                FlyoverPreset.curated[1], // Westminster (Big Ben / Parliament / Westminster Bridge)
+            ]
+
+            for preset in streetPresets {
+                store.loadBlockingForPreview(preset: preset)
+                renderer.uploadTilesIfNeeded(store.loadedTiles, revision: store.sceneRevision)
+                let span = store.elevationSpanMeters
+                renderer.minUpMeters = span.0
+                renderer.maxUpMeters = span.1
+                renderer.showStreetNodes = false
+                renderer.showGaussianSplat = false
+
+                // Verify Instant Watertight 4K Projective Cubemap Re-Texturing on Flyover C3M (8 stops!)
+                if let munin = store.liveMuninClient,
+                   let tile = try? munin.loadTileAt(lat: store.anchorLat, lon: store.anchorLon) {
+                    let stops = tile.stops
+                    var byDate: [String: [FfiMuninStop]] = [:]
+                    for s in stops {
+                        byDate[String(s.capturedIso.prefix(10)), default: []].append(s)
+                    }
+                    if let bestDay = byDate.keys.sorted(by: >).first(where: { (byDate[$0]?.count ?? 0) >= 8 }) ?? byDate.max(by: { $0.value.count < $1.value.count })?.key,
+                       let dayStops = byDate[bestDay] {
+                        let sorted = dayStops.sorted {
+                            muninHaversineMeters(lat1: store.anchorLat, lon1: store.anchorLon, lat2: $0.lat, lon2: $0.lon)
+                            < muninHaversineMeters(lat1: store.anchorLat, lon1: store.anchorLon, lat2: $1.lat, lon2: $1.lon)
+                        }
+                        var picked: [FfiMuninStop] = []
+                        for s in sorted {
+                            if picked.allSatisfy({ muninHaversineMeters(lat1: $0.lat, lon1: $0.lon, lat2: s.lat, lon2: s.lon) >= 7.5 }) {
+                                picked.append(s)
+                                if picked.count >= 8 { break }
+                            }
+                        }
+                        let tMesh = CFAbsoluteTimeGetCurrent()
+                        var firstEye: SIMD3<Float>?
+                        var firstHeading: Float = 0
+                        for (idx, s) in picked.enumerated() {
+                            let lod = min(s.maxLod, max(s.minLod, idx < 6 ? 2 : 3))
+                            if let m = try? munin.fetchPanoProjectiveMesh(
+                                imdataId: s.imdataId, buildId: s.buildId,
+                                tileZ: s.tileZ, tileX: s.tileX, tileY: s.tileY,
+                                lod: lod,
+                                anchorLat: store.anchorLat, anchorLon: store.anchorLon, anchorAltM: store.anchorAltWgs84,
+                                maxDistM: 86.0
+                            ) {
+                                let eye = SIMD3<Float>(m.eyeEnu.east, m.eyeEnu.north, m.eyeEnu.up)
+                                if firstEye == nil { firstEye = eye; firstHeading = Float(s.headingDeg) }
+                                let masked = FlyoverMetalRenderer.maskPedestriansInFaces(m.faces)
+                                renderer.upsertStreetMeshStop(stop: s, mesh: m, lod: lod, cameraEye: eye, maskedFaces: masked)
+                            }
+                        }
+                        let meshMs = (CFAbsoluteTimeGetCurrent() - tMesh) * 1000.0
+                        print(String(format: "[4K City %@] Baked %d 360° cubemaps + dual-depth (%@) in %.0f ms", preset.id, renderer.currentStreetMeshStopCount, bestDay, meshMs))
+                        if let eye = firstEye {
+                            // 0) Raw Flyover baseline at street level (for direct A/B comparison!)
+                            let pStreet = FreeCameraPose.fromYawPitchRoll(eye: eye, yawDeg: firstHeading, pitchDeg: 8.0, fovYDeg: 62.0)
+                            renderer.showStreetMesh = false
+                            try? renderer.renderPreviewPNG(width: 1280, height: 800, to: outURL.appendingPathComponent("raw-\(preset.id)-street.png"), poseOverride: pStreet)
+
+                            // 1) Watertight 4K City at sidewalk/street eye level (2 m)
+                            renderer.showStreetMesh = true
+                            try? renderer.renderPreviewPNG(width: 1280, height: 800, to: outURL.appendingPathComponent("proj4k-\(preset.id)-street.png"), poseOverride: pStreet)
+
+                            // 2) Hovering 6 m above road, shifted laterally (matches user's exact street hover angle!)
+                            let pHover = FreeCameraPose.fromYawPitchRoll(eye: eye + SIMD3<Float>(3.0, 4.0, 5.5), yawDeg: firstHeading + 16.0, pitchDeg: -6.0, fovYDeg: 62.0)
+                            try? renderer.renderPreviewPNG(width: 1280, height: 800, to: outURL.appendingPathComponent("proj4k-\(preset.id)-hover6m.png"), poseOverride: pHover)
+
+                            // 3) Mid-air 28 m oblique glide
+                            let pMid = FreeCameraPose.fromYawPitchRoll(eye: eye + SIMD3<Float>(0.0, 0.0, 28.0), yawDeg: firstHeading + 12.0, pitchDeg: -26.0, fovYDeg: 58.0)
+                            try? renderer.renderPreviewPNG(width: 1280, height: 800, to: outURL.appendingPathComponent("proj4k-\(preset.id)-mid28m.png"), poseOverride: pMid)
+
+                            // 4) Bird's-eye Flyover overview (must be 100% untouched razor-sharp Flyover C3M!)
+                            renderer.snapCamera(yawDeg: preset.initialYawDeg, pitchDeg: preset.initialPitchDeg, distance: preset.initialDistance, target: SIMD3<Float>(0, 0, preset.initialTargetHeight))
+                            renderer.freeCameraPose = nil
+                            try? renderer.renderPreviewPNG(width: 1280, height: 800, to: outURL.appendingPathComponent("proj4k-\(preset.id)-birdseye.png"))
+                        }
+                        renderer.clearStreetMeshStops()
+                    }
+                }
+            }
+
+            if CommandLine.arguments.contains("--street-only") {
+                return
+            }
+
+            // Reload Vauxhall for 3DGS test
             let vauxhall = FlyoverPreset.curated[0]
             store.loadBlockingForPreview(preset: vauxhall)
             renderer.uploadTilesIfNeeded(store.loadedTiles, revision: store.sceneRevision)
@@ -307,71 +395,6 @@ struct Flyover3DApp {
             renderer.minUpMeters = span.0
             renderer.maxUpMeters = span.1
             renderer.showStreetNodes = false
-
-            // 3A. Verify Instant 4K Multi-View Projective MCP4 Street Mesh (Apple Maps ULR)
-            if let munin = store.liveMuninClient,
-               let tile = try? munin.loadTileAt(lat: store.anchorLat, lon: store.anchorLon) {
-                let stops = tile.stops
-                var byDate: [String: [FfiMuninStop]] = [:]
-                for s in stops {
-                    byDate[String(s.capturedIso.prefix(10)), default: []].append(s)
-                }
-                if let bestDay = byDate.keys.sorted(by: >).first(where: { (byDate[$0]?.count ?? 0) >= 6 }),
-                   let dayStops = byDate[bestDay] {
-                    let sorted = dayStops.sorted {
-                        muninHaversineMeters(lat1: store.anchorLat, lon1: store.anchorLon, lat2: $0.lat, lon2: $0.lon)
-                        < muninHaversineMeters(lat1: store.anchorLat, lon1: store.anchorLon, lat2: $1.lat, lon2: $1.lon)
-                    }
-                    var picked: [FfiMuninStop] = []
-                    for s in sorted {
-                        if picked.allSatisfy({ muninHaversineMeters(lat1: $0.lat, lon1: $0.lon, lat2: s.lat, lon2: s.lon) >= 5.0 }) {
-                            picked.append(s)
-                            if picked.count >= 6 { break }
-                        }
-                    }
-                    let tMesh = CFAbsoluteTimeGetCurrent()
-                    var firstEye: SIMD3<Float>?
-                    var firstHeading: Float = 0
-                    for s in picked {
-                        let lod = min(s.maxLod, max(s.minLod, 2))
-                        if let m = try? munin.fetchPanoProjectiveMesh(
-                            imdataId: s.imdataId, buildId: s.buildId,
-                            tileZ: s.tileZ, tileX: s.tileX, tileY: s.tileY,
-                            lod: lod,
-                            anchorLat: store.anchorLat, anchorLon: store.anchorLon, anchorAltM: store.anchorAltWgs84,
-                            maxDistM: 60.0
-                        ) {
-                            let eye = SIMD3<Float>(m.eyeEnu.east, m.eyeEnu.north, m.eyeEnu.up)
-                            if firstEye == nil { firstEye = eye; firstHeading = Float(s.headingDeg) }
-                            renderer.upsertStreetMeshStop(stop: s, mesh: m, lod: lod, cameraEye: eye)
-                        }
-                    }
-                    let meshMs = (CFAbsoluteTimeGetCurrent() - tMesh) * 1000.0
-                    print(String(format: "[4K Street Mesh] Loaded %d MCP4+HEIC stops (%@) in %.0f ms", renderer.currentStreetMeshStopCount, bestDay, meshMs))
-                    if let eye = firstEye {
-                        renderer.showStreetMesh = true
-                        renderer.showGaussianSplat = false
-                        // 1) Sidewalk level
-                        let pStreet = FreeCameraPose.fromYawPitchRoll(eye: eye, yawDeg: firstHeading, pitchDeg: 8.0, fovYDeg: 62.0)
-                        try? renderer.renderPreviewPNG(width: 1280, height: 800, to: outURL.appendingPathComponent("mcp4-vauxhall-street.png"), poseOverride: pStreet)
-                        // 2) Pure novel elevated + laterally shifted 3D parallax view (between stops!)
-                        let pNovel = FreeCameraPose.fromYawPitchRoll(eye: eye + SIMD3<Float>(3.0, 4.0, 5.5), yawDeg: firstHeading + 16.0, pitchDeg: -6.0, fovYDeg: 62.0)
-                        try? renderer.renderPreviewPNG(width: 1280, height: 800, to: outURL.appendingPathComponent("mcp4-vauxhall-novel-parallax.png"), poseOverride: pNovel)
-                        // 3) Mid-air 26 m Street -> Sky cross-fade right above the road!
-                        let pMid = FreeCameraPose.fromYawPitchRoll(eye: eye + SIMD3<Float>(0.0, 0.0, 26.0), yawDeg: firstHeading + 10.0, pitchDeg: -26.0, fovYDeg: 58.0)
-                        try? renderer.renderPreviewPNG(width: 1280, height: 800, to: outURL.appendingPathComponent("mcp4-vauxhall-transition-26m.png"), poseOverride: pMid)
-                        // 4) Bird's-eye Flyover overview (must be 100% untouched razor-sharp Flyover C3M!)
-                        renderer.snapCamera(yawDeg: vauxhall.initialYawDeg, pitchDeg: vauxhall.initialPitchDeg, distance: vauxhall.initialDistance, target: SIMD3<Float>(0, 0, vauxhall.initialTargetHeight))
-                        renderer.freeCameraPose = nil
-                        try? renderer.renderPreviewPNG(width: 1280, height: 800, to: outURL.appendingPathComponent("mcp4-vauxhall-birdseye.png"))
-                    }
-                    renderer.clearStreetMeshStops()
-                }
-            }
-
-            if CommandLine.arguments.contains("--street-only") {
-                return
-            }
 
             // 3B. Verify Fixed v2 Street-Corridor 3DGS (SH0 + MCP4 depth + open-sky alpha supervision!)
             var cfg = GSBakeConfig()

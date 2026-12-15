@@ -437,7 +437,7 @@ struct FlyoverContentView: View {
                         ProgressView().controlSize(.small).scaleEffect(0.55)
                     }
                     Text(store.showStreetMesh
-                         ? (store.loadedStreetMeshCount > 0 ? "4K Street (\(store.loadedStreetMeshCount))" : "4K Street")
+                         ? (store.loadedStreetMeshCount > 0 ? "4K City (\(store.loadedStreetMeshCount))" : "4K City")
                          : "4K Off")
                 }
                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
@@ -449,7 +449,22 @@ struct FlyoverContentView: View {
                 .background(store.showStreetMesh ? Color.green : Color.white.opacity(0.12), in: Capsule())
             }
             .buttonStyle(.plain)
-            .help("Toggle live 4K Multi-View Projective MCP4 street meshes")
+            .help("Toggle watertight 4K Look Around re-texturing projected directly onto Flyover 3D buildings & roads")
+
+            Button {
+                store.toggleNearest360Photo()
+            } label: {
+                Label("360° Photo", systemImage: "camera.aperture")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(store.activeStreetPano != nil ? .black : .white)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(store.activeStreetPano != nil ? Color.cyan : Color.white.opacity(0.14), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .help("Snap to exact native 360° Look Around photo at nearest stop (press WASD to glide back into 3D)")
 
             Button {
                 store.flyToStreetLevel()
@@ -521,16 +536,16 @@ struct FlyoverContentView: View {
                 .buttonStyle(.plain)
             }
 
-            // Instant 4K Multi-View Projective MCP4 Street Mesh (Apple Maps style, zero bake wait!)
+            // Instant Watertight 4K Projective Re-Texturing on Flyover 3D Buildings & Roads
             VStack(alignment: .leading, spacing: 6) {
                 Toggle(isOn: $store.showStreetMesh) {
-                    Text("4K Multi-View Street Mesh (Instant)")
+                    Text("4K Street Re-Texturing on 3D City (Instant)")
                         .font(.system(size: 10.5, weight: .semibold))
                 }
                 .toggleStyle(.switch)
                 .controlSize(.mini)
 
-                Text("Projects native 2208×1872 Look Around HEIC photos live onto decoded MCP4 3D street geometry (~1s stream) and fades seamlessly into untouched Flyover C3M above 9 m.")
+                Text("Projects native 2208×1872 Look Around 360° cubemaps directly onto watertight Flyover 3D buildings & roads with dual-depth occlusion (C3M + MCP4), fading cleanly into aerial Flyover at altitude.")
                     .font(.system(size: 9.5))
                     .foregroundStyle(.white.opacity(0.68))
                     .fixedSize(horizontal: false, vertical: true)
@@ -547,6 +562,20 @@ struct FlyoverContentView: View {
                             .padding(.horizontal, 9)
                             .padding(.vertical, 4.5)
                             .background(Color.cyan, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        store.toggleNearest360Photo()
+                    } label: {
+                        Label("360°", systemImage: "camera.aperture")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize()
+                            .foregroundStyle(store.activeStreetPano != nil ? .black : .white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4.5)
+                            .background(store.activeStreetPano != nil ? Color.cyan : .white.opacity(0.16), in: Capsule())
                     }
                     .buttonStyle(.plain)
 
@@ -659,12 +688,31 @@ struct FlyoverContentView: View {
             }
 
             if store.splatGaussianCount > 0 {
-                Toggle(isOn: $store.showGaussianSplat) {
-                    Text("Show Street 3D Gaussian Splats (G)")
-                        .font(.system(size: 10.5))
+                HStack(spacing: 6) {
+                    Toggle(isOn: $store.showGaussianSplat) {
+                        Text("Show Street 3D Gaussian Splats (G)")
+                            .font(.system(size: 10.5))
+                    }
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+
+                    if store.splatSampleStreetPose != nil {
+                        Spacer()
+                        Button {
+                            store.flyToStreetLevel(preferBakedSplat: true)
+                        } label: {
+                            Text("Jump to 3DGS")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .lineLimit(1)
+                                .fixedSize()
+                                .foregroundStyle(.black)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Color(red: 0.74, green: 0.56, blue: 1.0), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
-                .toggleStyle(.switch)
-                .controlSize(.mini)
 
                 Toggle(isOn: $store.splatStandaloneMode) {
                     Text("Pure 3DGS + Look Around Sky (hide mesh)")
