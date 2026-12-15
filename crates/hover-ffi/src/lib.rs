@@ -1,7 +1,7 @@
 //! UniFFI 0.32 bindings exposing `hover-core` to the SwiftUI/Metal macOS app.
 
 use hover_core::{
-    flyover, globe, holidays, munin, satellite, solar, weather_endpoint, weather_forecast,
+    flyover, globe, holidays, munin, pnp, satellite, solar, weather_endpoint, weather_forecast,
     weather_scale, weather_store, weather_tile,
 };
 use std::collections::HashMap;
@@ -1452,4 +1452,231 @@ impl FfiLiveFlyoverClient {
             .map(|p| p.to_string_lossy().into_owned())
             .map_err(|message| HoverFfiError::Runtime { message })
     }
+}
+
+// ---------------------------------------------------------------------------
+// Unified WGS84 <-> ENU & 6-DoF RANSAC PnP Camera Localization
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, uniffi::Record)]
+pub struct FfiEnuPoint {
+    pub east: f32,
+    pub north: f32,
+    pub up: f32,
+}
+
+#[derive(Debug, Clone, Copy, uniffi::Record)]
+pub struct FfiLlaPoint {
+    pub lat: f64,
+    pub lon: f64,
+    pub alt_wgs84_m: f64,
+}
+
+#[derive(Debug, Clone, Copy, uniffi::Record)]
+pub struct FfiCorrespondence2D3D {
+    pub pixel_x: f64,
+    pub pixel_y: f64,
+    pub world_east: f64,
+    pub world_north: f64,
+    pub world_up: f64,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiSolvedCameraPose {
+    pub eye_east: f64,
+    pub eye_north: f64,
+    pub eye_up: f64,
+    pub forward_east: f64,
+    pub forward_north: f64,
+    pub forward_up: f64,
+    pub right_east: f64,
+    pub right_north: f64,
+    pub right_up: f64,
+    pub up_east: f64,
+    pub up_north: f64,
+    pub up_up: f64,
+    pub lat: f64,
+    pub lon: f64,
+    pub alt_wgs84_m: f64,
+    pub yaw_deg: f64,
+    pub pitch_deg: f64,
+    pub roll_deg: f64,
+    pub fov_y_deg: f64,
+    pub focal_px: f64,
+    pub inlier_count: u32,
+    pub total_correspondences: u32,
+    pub reproj_rmse_px: f64,
+    pub inlier_indices: Vec<u32>,
+}
+
+#[uniffi::export]
+pub fn flyover_lla_to_enu(
+    anchor_lat: f64,
+    anchor_lon: f64,
+    anchor_alt_m: f64,
+    lat: f64,
+    lon: f64,
+    alt_m: f64,
+) -> FfiEnuPoint {
+    let frame = flyover::EnuFrame::from_lla(anchor_lat, anchor_lon, anchor_alt_m);
+    let p = frame.lla_to_enu(lat, lon, alt_m);
+    FfiEnuPoint {
+        east: p[0],
+        north: p[1],
+        up: p[2],
+    }
+}
+
+#[uniffi::export]
+pub fn flyover_enu_to_lla(
+    anchor_lat: f64,
+    anchor_lon: f64,
+    anchor_alt_m: f64,
+    east: f64,
+    north: f64,
+    up: f64,
+) -> FfiLlaPoint {
+    let frame = flyover::EnuFrame::from_lla(anchor_lat, anchor_lon, anchor_alt_m);
+    let (lat, lon, alt_wgs84_m) = frame.enu_to_lla([east, north, up]);
+    FfiLlaPoint {
+        lat,
+        lon,
+        alt_wgs84_m,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[uniffi::export]
+pub fn flyover_solve_camera_pose_pnp(
+    correspondences: Vec<FfiCorrespondence2D3D>,
+    anchor_lat: f64,
+    anchor_lon: f64,
+    anchor_alt_m: f64,
+    image_width: f64,
+    image_height: f64,
+    fov_y_deg_hint: Option<f64>,
+    refine_focal: bool,
+    inlier_thresh_px: f64,
+) -> Result<FfiSolvedCameraPose, HoverFfiError> {
+    let frame = flyover::EnuFrame::from_lla(anchor_lat, anchor_lon, anchor_alt_m);
+    let corrs: Vec<pnp::Correspondence2D3D> = correspondences
+        .into_iter()
+        .map(|c| pnp::Correspondence2D3D {
+            pixel_x: c.pixel_x,
+            pixel_y: c.pixel_y,
+            world_enu: [c.world_east, c.world_north, c.world_up],
+        })
+        .collect();
+    let solved = pnp::solve_camera_pose_pnp(
+        &corrs,
+        &frame,
+        pnp::PnpOptions {
+            image_width,
+            image_height,
+            fov_y_deg_hint,
+            refine_focal,
+            inlier_thresh_px: inlier_thresh_px.max(1.0),
+            max_ransac_iters: 1500,
+        },
+    )
+    .map_err(|message| HoverFfiError::Runtime { message })?;
+
+    Ok(FfiSolvedCameraPose {
+        eye_east: solved.eye_enu[0],
+        eye_north: solved.eye_enu[1],
+        eye_up: solved.eye_enu[2],
+        forward_east: solved.forward_enu[0],
+        forward_north: solved.forward_enu[1],
+        forward_up: solved.forward_enu[2],
+        right_east: solved.right_enu[0],
+        right_north: solved.right_enu[1],
+        right_up: solved.right_enu[2],
+        up_east: solved.up_enu[0],
+        up_north: solved.up_enu[1],
+        up_up: solved.up_enu[2],
+        lat: solved.lat,
+        lon: solved.lon,
+        alt_wgs84_m: solved.alt_wgs84_m,
+        yaw_deg: solved.yaw_deg,
+        pitch_deg: solved.pitch_deg,
+        roll_deg: solved.roll_deg,
+        fov_y_deg: solved.fov_y_deg,
+        focal_px: solved.focal_px,
+        inlier_count: solved.inlier_count as u32,
+        total_correspondences: solved.total_correspondences as u32,
+        reproj_rmse_px: solved.reproj_rmse_px,
+        inlier_indices: solved.inlier_indices.into_iter().map(|i| i as u32).collect(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[uniffi::export]
+pub fn flyover_match_and_solve_pnp(
+    query_rgba: Vec<u8>,
+    query_width: u32,
+    query_height: u32,
+    render_rgba: Vec<u8>,
+    render_world_xyz_bytes: Vec<u8>,
+    render_width: u32,
+    render_height: u32,
+    anchor_lat: f64,
+    anchor_lon: f64,
+    anchor_alt_m: f64,
+    fov_y_deg_hint: Option<f64>,
+    refine_focal: bool,
+    inlier_thresh_px: f64,
+) -> Result<FfiSolvedCameraPose, HoverFfiError> {
+    let world_xyz_f32: Vec<f32> = render_world_xyz_bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&b| f32::from_le_bytes(b))
+        .collect();
+    let frame = flyover::EnuFrame::from_lla(anchor_lat, anchor_lon, anchor_alt_m);
+    let solved = pnp::match_and_solve_pnp(
+        &query_rgba,
+        query_width as usize,
+        query_height as usize,
+        &render_rgba,
+        &world_xyz_f32,
+        render_width as usize,
+        render_height as usize,
+        &frame,
+        pnp::PnpOptions {
+            image_width: query_width as f64,
+            image_height: query_height as f64,
+            fov_y_deg_hint,
+            refine_focal,
+            inlier_thresh_px: inlier_thresh_px.max(1.5),
+            max_ransac_iters: 1500,
+        },
+    )
+    .map_err(|message| HoverFfiError::Runtime { message })?;
+
+    Ok(FfiSolvedCameraPose {
+        eye_east: solved.eye_enu[0],
+        eye_north: solved.eye_enu[1],
+        eye_up: solved.eye_enu[2],
+        forward_east: solved.forward_enu[0],
+        forward_north: solved.forward_enu[1],
+        forward_up: solved.forward_enu[2],
+        right_east: solved.right_enu[0],
+        right_north: solved.right_enu[1],
+        right_up: solved.right_enu[2],
+        up_east: solved.up_enu[0],
+        up_north: solved.up_enu[1],
+        up_up: solved.up_enu[2],
+        lat: solved.lat,
+        lon: solved.lon,
+        alt_wgs84_m: solved.alt_wgs84_m,
+        yaw_deg: solved.yaw_deg,
+        pitch_deg: solved.pitch_deg,
+        roll_deg: solved.roll_deg,
+        fov_y_deg: solved.fov_y_deg,
+        focal_px: solved.focal_px,
+        inlier_count: solved.inlier_count as u32,
+        total_correspondences: solved.total_correspondences as u32,
+        reproj_rmse_px: solved.reproj_rmse_px,
+        inlier_indices: solved.inlier_indices.into_iter().map(|i| i as u32).collect(),
+    })
 }

@@ -6,6 +6,7 @@ pub mod holidays;
 pub mod lzma1;
 pub mod mcp4_mesh;
 pub mod munin;
+pub mod pnp;
 pub mod satellite;
 pub mod solar;
 pub mod weather_endpoint;

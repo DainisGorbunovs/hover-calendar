@@ -7,6 +7,78 @@ import MetalKit
 import SwiftUI
 import simd
 
+/// Exact 6-DoF camera pose in local ENU coordinates (`+X=East, +Y=North, +Z=Up`).
+struct FreeCameraPose: Equatable {
+    var eye: SIMD3<Float>
+    var forward: SIMD3<Float>
+    var right: SIMD3<Float>
+    var up: SIMD3<Float>
+    var fovYDeg: Float
+
+    static func fromYawPitchRoll(
+        eye: SIMD3<Float>,
+        yawDeg: Float,
+        pitchDeg: Float,
+        rollDeg: Float = 0,
+        fovYDeg: Float = 48
+    ) -> FreeCameraPose {
+        let yaw = yawDeg * .pi / 180.0
+        let pitch = pitchDeg * .pi / 180.0
+        let roll = rollDeg * .pi / 180.0
+        let fwd = normalize(SIMD3<Float>(
+            sin(yaw) * cos(pitch),
+            cos(yaw) * cos(pitch),
+            sin(pitch)
+        ))
+        let worldUp = SIMD3<Float>(0, 0, 1)
+        let right0 = normalize(cross(fwd, worldUp))
+        let up0 = cross(right0, fwd)
+        let right = normalize(right0 * cos(roll) + up0 * sin(roll))
+        let up = normalize(up0 * cos(roll) - right0 * sin(roll))
+        return FreeCameraPose(eye: eye, forward: fwd, right: right, up: up, fovYDeg: fovYDeg)
+    }
+
+    var yawDeg: Float {
+        var y = atan2(forward.x, forward.y) * 180.0 / .pi
+        if y < 0 { y += 360 }
+        return y
+    }
+
+    var pitchDeg: Float {
+        asin(max(-1, min(1, forward.z))) * 180.0 / .pi
+    }
+}
+
+/// 3D street-level Look Around capture orb draped into the Flyover ENU coordinate frame.
+struct StreetCaptureNode: Identifiable {
+    let id: UInt64
+    let stop: FfiMuninStop
+    let positionEnu: SIMD3<Float>
+    let colorRgb: SIMD3<Float>
+}
+
+/// Decoded Look Around panorama textures + calibration uploaded for live overlay in Flyover 3D.
+struct ActiveStreetPano {
+    let stop: FfiMuninStop
+    let eyeEnu: SIMD3<Float>
+    let altWgs84M: Double
+    let textures: [MTLTexture?]
+}
+
+/// Dual-target offscreen render result (RGB + exact per-pixel ENU World-XYZ).
+struct MetalGBufferCapture {
+    let width: Int
+    let height: Int
+    /// Top-down RGBA8 bytes (`4 * width * height`).
+    let rgba: Data
+    /// Top-down little-endian `SIMD4<Float>` (`[E, N, U, valid]`, `16 * width * height` bytes).
+    let worldXyzBytes: Data
+    let validFraction: Float
+    /// 25th-percentile distance (meters) from camera eye to visible surfaces (rejects cameras stuck inside buildings).
+    let nearDepthP25: Float
+    let cgImage: CGImage
+}
+
 private let flyoverMetalShaderSource = """
 #include <metal_stdlib>
 using namespace metal;
@@ -17,7 +89,7 @@ struct SceneUniforms {
     float4 cameraPosAndFog;     // xyz = eye ENU, w = fog density
     float4 sunDirAndMode;       // xyz = unit sun dir, w = renderMode (0=3D, 1=4D-h, 2=Wire, 3=Elev)
     float4 elevRangeAndSlice;   // x = minUp, y = maxUp, z = hSlice (0,1,2..), w = wirePass (0 or 1)
-    float4 viewportSize;        // x = width, y = height, z = time, w = unused
+    float4 viewportSize;        // x = width, y = height, z = overlayAlpha, w = aspect
 };
 
 // ---------------- Full-screen Atmospheric Sky Dome ----------------
@@ -107,22 +179,22 @@ vertex MeshOut mesh_vertex(
 
 static inline float3 elevationRamp(float t) {
     t = clamp(t, 0.0, 1.0);
-    float3 c0 = float3(0.10, 0.21, 0.48); // low ground / river
-    float3 c1 = float3(0.14, 0.62, 0.68); // mid-rise
-    float3 c2 = float3(0.55, 0.82, 0.36); // tall buildings
-    float3 c3 = float3(0.98, 0.72, 0.18); // skyscraper shafts
-    float3 c4 = float3(0.95, 0.26, 0.32); // spire peaks
+    float3 c0 = float3(0.10, 0.21, 0.48);
+    float3 c1 = float3(0.14, 0.62, 0.68);
+    float3 c2 = float3(0.55, 0.82, 0.36);
+    float3 c3 = float3(0.98, 0.72, 0.18);
+    float3 c4 = float3(0.95, 0.26, 0.32);
     if (t < 0.25) return mix(c0, c1, t / 0.25);
     if (t < 0.50) return mix(c1, c2, (t - 0.25) / 0.25);
     if (t < 0.75) return mix(c2, c3, (t - 0.50) / 0.25);
     return mix(c3, c4, (t - 0.75) / 0.25);
 }
 
-fragment float4 mesh_fragment(
-    MeshOut in [[stage_in]],
-    constant SceneUniforms& u [[buffer(0)]],
-    texture2d<float> atlasTex [[texture(0)]],
-    sampler atlasSamp [[sampler(0)]]
+static inline float4 shadeMeshFragment(
+    MeshOut in,
+    constant SceneUniforms& u,
+    texture2d<float> atlasTex,
+    sampler atlasSamp
 ) {
     int mode = int(round(u.sunDirAndMode.w));
     int hSlice = int(round(u.elevRangeAndSlice.z));
@@ -147,14 +219,12 @@ fragment float4 mesh_fragment(
 
     float ndl = max(dot(N, sunDir), 0.0);
     float hemi = 0.5 + 0.5 * clamp(N.z, -1.0, 1.0);
-    // Preserve baked aerial daylight while giving crisp 3D relief shading
     float3 light = mix(float3(0.82, 0.87, 0.95), float3(1.05, 1.04, 1.00), hemi) * (0.85 + 0.25 * ndl);
 
     float3 shadedLin;
     if (mode == 0) {
         shadedLin = texLin * light;
     } else if (mode == 1) {
-        // 4D Octree X-Ray: vividly distinguish h=0 ground vs h=1 / h>=2 skyscraper slices
         float lum = dot(texLin, float3(0.2126, 0.7152, 0.0722));
         float3 sliceTint = (hSlice == 0)
             ? float3(0.20, 0.44, 0.78)
@@ -162,18 +232,15 @@ fragment float4 mesh_fragment(
         float3 base = mix(sliceTint * (0.45 + 0.75 * sqrt(max(lum, 0.01))), texLin * sliceTint * 1.4, 0.35);
         shadedLin = base * (0.75 + 0.40 * ndl);
     } else if (mode == 2) {
-        // Darkened base beneath wireframe pass
         float lum = dot(texLin, float3(0.2126, 0.7152, 0.0722));
         shadedLin = float3(0.05, 0.08, 0.13) + texLin * 0.16 + float3(0.06, 0.10, 0.16) * (ndl * 0.5 + lum * 0.25);
     } else {
-        // Elevation colormap
         float t = (in.worldPos.z - u.elevRangeAndSlice.x) / max(u.elevRangeAndSlice.y - u.elevRangeAndSlice.x, 1.0);
         float3 ramp = pow(elevationRamp(t), float3(2.2));
         float lum = dot(texLin, float3(0.2126, 0.7152, 0.0722));
         shadedLin = ramp * (0.62 + 0.35 * sqrt(max(lum, 0.01))) * (0.76 + 0.35 * ndl);
     }
 
-    // Subtle atmospheric aerial perspective toward horizon sky
     float fogAmount = 1.0 - exp(-dist * u.cameraPosAndFog.w);
     fogAmount = clamp(fogAmount * 0.85, 0.0, 0.82);
     float3 fogSkySrgb = skyColorForDir(normalize(float3(viewDir.x, viewDir.y, max(viewDir.z, 0.02))), sunDir);
@@ -182,6 +249,186 @@ fragment float4 mesh_fragment(
     float3 outLin = mix(shadedLin, fogSkyLin, fogAmount);
     float3 outSrgb = pow(max(outLin, 0.0), float3(1.0 / 2.2));
     return float4(outSrgb, 1.0);
+}
+
+fragment float4 mesh_fragment(
+    MeshOut in [[stage_in]],
+    constant SceneUniforms& u [[buffer(0)]],
+    texture2d<float> atlasTex [[texture(0)]],
+    sampler atlasSamp [[sampler(0)]]
+) {
+    return shadeMeshFragment(in, u, atlasTex, atlasSamp);
+}
+
+// ---------------- Dual-Target G-Buffer (Color + Exact ENU World-XYZ) ----------------
+
+struct GBufferOut {
+    float4 color    [[color(0)]];
+    float4 worldXyz [[color(1)]];
+};
+
+fragment GBufferOut gbuffer_sky_fragment(SkyOut in [[stage_in]], constant SceneUniforms& u [[buffer(0)]]) {
+    float4 nearClip = float4(in.ndc.x, in.ndc.y, 0.0, 1.0);
+    float4 farClip  = float4(in.ndc.x, in.ndc.y, 1.0, 1.0);
+    float4 pNear = u.invViewProj * nearClip;
+    float4 pFar  = u.invViewProj * farClip;
+    float3 wNear = pNear.xyz / max(abs(pNear.w), 1e-6);
+    float3 wFar  = pFar.xyz  / max(abs(pFar.w),  1e-6);
+    float3 dir = normalize(wFar - wNear);
+    GBufferOut o;
+    o.color = float4(skyColorForDir(dir, normalize(u.sunDirAndMode.xyz)), 1.0);
+    o.worldXyz = float4(0.0, 0.0, 0.0, 0.0);
+    return o;
+}
+
+fragment GBufferOut gbuffer_mesh_fragment(
+    MeshOut in [[stage_in]],
+    constant SceneUniforms& u [[buffer(0)]],
+    texture2d<float> atlasTex [[texture(0)]],
+    sampler atlasSamp [[sampler(0)]]
+) {
+    GBufferOut o;
+    o.color = shadeMeshFragment(in, u, atlasTex, atlasSamp);
+    o.worldXyz = float4(in.worldPos, 1.0);
+    return o;
+}
+
+// ---------------- 3D Look Around Street Capture Orbs ----------------
+
+struct OrbInstance {
+    float4 posAndSize; // xyz = ENU position, w = point size px
+    float4 color;      // rgb + alpha
+};
+
+struct OrbOut {
+    float4 position [[position]];
+    float pointSize [[point_size]];
+    float4 color;
+};
+
+vertex OrbOut orb_vertex(
+    uint vid [[vertex_id]],
+    const device OrbInstance* orbs [[buffer(0)]],
+    constant SceneUniforms& u      [[buffer(1)]]
+) {
+    OrbInstance orb = orbs[vid];
+    OrbOut o;
+    float4 clip = u.viewProj * float4(orb.posAndSize.xyz, 1.0);
+    o.position = clip;
+    float dist = max(length(orb.posAndSize.xyz - u.cameraPosAndFog.xyz), 10.0);
+    o.pointSize = clamp(orb.posAndSize.w * (320.0 / dist), 5.0, 18.0);
+    o.color = orb.color;
+    return o;
+}
+
+fragment float4 orb_fragment(OrbOut in [[stage_in]], float2 pcoord [[point_coord]]) {
+    float2 d = pcoord * 2.0 - 1.0;
+    float r2 = dot(d, d);
+    if (r2 > 1.0) discard_fragment();
+    float r = sqrt(r2);
+    float ring = smoothstep(0.62, 0.78, r);
+    float core = 1.0 - smoothstep(0.0, 0.70, r);
+    float3 col = mix(in.color.rgb, float3(1.0), core * 0.45 + ring * 0.8);
+    float alpha = (1.0 - smoothstep(0.78, 1.0, r)) * in.color.a;
+    return float4(col, alpha);
+}
+
+// ---------------- Live Look Around Panorama Blend Overlay ----------------
+
+struct FaceShaderParams {
+    float4 right;
+    float4 up;
+    float4 forward;
+    float4 lens; // (invFovS, invFovH, cyRad, valid)
+};
+
+struct StreetPanoUniforms {
+    float4 enuToRig0;
+    float4 enuToRig1;
+    float4 enuToRig2;
+    FaceShaderParams face[6];
+    float4x4 invViewProj;
+    float4 blendMeta; // x = alpha, y = valid
+};
+
+static inline float4 sampleStreetFace(
+    texture2d<float> tex,
+    sampler s,
+    float3 rayRig,
+    FaceShaderParams fp,
+    int idx
+) {
+    if (fp.lens.w < 0.5) return float4(0.0);
+    float3 df = float3(
+        dot(fp.right.xyz, rayRig),
+        dot(fp.up.xyz, rayRig),
+        dot(fp.forward.xyz, rayRig)
+    );
+    float az = atan2(df.x, df.z);
+    float el = asin(clamp(df.y, -1.0, 1.0));
+    float u = 0.5 + az * fp.lens.x;
+    float v = 0.5 - (el - fp.lens.z) * fp.lens.y;
+    if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) return float4(0.0);
+
+    float marginU = (idx == 0 || idx == 2) ? 0.032 : 0.045;
+    float marginV = (idx < 4) ? 0.045 : 0.065;
+    float wx = smoothstep(0.0, marginU, min(u, 1.0 - u));
+    float wy = smoothstep(0.0, marginV, min(v, 1.0 - v));
+    float w = max(wx * wy, 1e-4);
+    if (idx >= 4) w *= 0.28;
+    float3 col = tex.sample(s, float2(u, v)).rgb;
+    return float4(col * w, w);
+}
+
+fragment float4 street_pano_fragment(
+    SkyOut in [[stage_in]],
+    constant StreetPanoUniforms& pu [[buffer(0)]],
+    texture2d<float> f0 [[texture(0)]],
+    texture2d<float> f1 [[texture(1)]],
+    texture2d<float> f2 [[texture(2)]],
+    texture2d<float> f3 [[texture(3)]],
+    texture2d<float> f4 [[texture(4)]],
+    texture2d<float> f5 [[texture(5)]],
+    sampler s [[sampler(0)]]
+) {
+    if (pu.blendMeta.y < 0.5 || pu.blendMeta.x <= 0.001) discard_fragment();
+    float4 pNear = pu.invViewProj * float4(in.ndc.x, in.ndc.y, 0.0, 1.0);
+    float4 pFar  = pu.invViewProj * float4(in.ndc.x, in.ndc.y, 1.0, 1.0);
+    float3 rayEnu = normalize(pFar.xyz / max(abs(pFar.w), 1e-6) - pNear.xyz / max(abs(pNear.w), 1e-6));
+    float3 rayRig = normalize(float3(
+        dot(pu.enuToRig0.xyz, rayEnu),
+        dot(pu.enuToRig1.xyz, rayEnu),
+        dot(pu.enuToRig2.xyz, rayEnu)
+    ));
+    float4 acc = float4(0.0);
+    acc += sampleStreetFace(f0, s, rayRig, pu.face[0], 0);
+    acc += sampleStreetFace(f1, s, rayRig, pu.face[1], 1);
+    acc += sampleStreetFace(f2, s, rayRig, pu.face[2], 2);
+    acc += sampleStreetFace(f3, s, rayRig, pu.face[3], 3);
+    acc += sampleStreetFace(f4, s, rayRig, pu.face[4], 4);
+    acc += sampleStreetFace(f5, s, rayRig, pu.face[5], 5);
+    if (acc.w <= 1e-4) discard_fragment();
+    return float4(acc.rgb / acc.w, pu.blendMeta.x);
+}
+
+// ---------------- Query Photo Verification Overlay ----------------
+
+struct PhotoOverlayUniforms {
+    float4 uvScaleOffset; // xy = scale, zw = offset (aspect-fit)
+    float4 alphaMeta;     // x = alpha
+};
+
+fragment float4 photo_overlay_fragment(
+    SkyOut in [[stage_in]],
+    constant PhotoOverlayUniforms& pu [[buffer(0)]],
+    texture2d<float> photoTex [[texture(0)]],
+    sampler s [[sampler(0)]]
+) {
+    float2 screenUv = float2(in.ndc.x * 0.5 + 0.5, 0.5 - in.ndc.y * 0.5);
+    float2 uv = (screenUv - pu.uvScaleOffset.zw) / max(pu.uvScaleOffset.xy, float2(1e-4));
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) discard_fragment();
+    float3 col = photoTex.sample(s, uv).rgb;
+    return float4(col, pu.alphaMeta.x);
 }
 """
 
@@ -192,6 +439,44 @@ private struct SceneUniforms {
     var sunDirAndMode: SIMD4<Float>
     var elevRangeAndSlice: SIMD4<Float>
     var viewportSize: SIMD4<Float>
+}
+
+private struct OrbInstance {
+    var posAndSize: SIMD4<Float>
+    var color: SIMD4<Float>
+}
+
+private struct FaceShaderParams {
+    var right: SIMD4<Float>
+    var up: SIMD4<Float>
+    var forward: SIMD4<Float>
+    var lens: SIMD4<Float>
+
+    static let empty = FaceShaderParams(
+        right: SIMD4<Float>(1, 0, 0, 0),
+        up: SIMD4<Float>(0, 1, 0, 0),
+        forward: SIMD4<Float>(0, 0, 1, 0),
+        lens: SIMD4<Float>(0, 0, 0, 0)
+    )
+}
+
+private struct StreetPanoUniforms {
+    var enuToRig0: SIMD4<Float>
+    var enuToRig1: SIMD4<Float>
+    var enuToRig2: SIMD4<Float>
+    var face0: FaceShaderParams
+    var face1: FaceShaderParams
+    var face2: FaceShaderParams
+    var face3: FaceShaderParams
+    var face4: FaceShaderParams
+    var face5: FaceShaderParams
+    var invViewProj: simd_float4x4
+    var blendMeta: SIMD4<Float>
+}
+
+private struct PhotoOverlayUniforms {
+    var uvScaleOffset: SIMD4<Float>
+    var alphaMeta: SIMD4<Float>
 }
 
 private struct GPUSubmesh {
@@ -215,26 +500,38 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
     private let skyPipeline: MTLRenderPipelineState
     private let meshPipeline: MTLRenderPipelineState
     private let wirePipeline: MTLRenderPipelineState
+    private let gbufferSkyPipeline: MTLRenderPipelineState
+    private let gbufferMeshPipeline: MTLRenderPipelineState
+    private let orbPipeline: MTLRenderPipelineState
+    private let streetPanoPipeline: MTLRenderPipelineState
+    private let photoOverlayPipeline: MTLRenderPipelineState
+
     private let skyDepthState: MTLDepthStencilState
     private let meshDepthState: MTLDepthStencilState
     private let wireDepthState: MTLDepthStencilState
     private let sampler: MTLSamplerState
+    private let linearSampler: MTLSamplerState
     private let fallbackTexture: MTLTexture
 
     private var gpuTiles: [GPUTile] = []
     private var uploadedRevision: UInt64 = 0
+    private var streetOrbBuffer: MTLBuffer?
+    private var streetOrbCount: Int = 0
+    private var streetNodesSnapshot: [StreetCaptureNode] = []
+    private var uploadedStreetRevision: UInt64 = 0
     private var lastFrameTime: CFTimeInterval = CACurrentMediaTime()
 
     // Live state synced from FlyoverStore on main thread
     var renderMode: FlyoverRenderMode = .photogrammetry
     var heightFilter: FlyoverHeightFilter = .all
     var autoOrbit: Bool = false
+    var showStreetNodes: Bool = true
     var sunAzimuthDeg: Float = 215
     var sunElevationDeg: Float = 42
     var minUpMeters: Float = 0
     var maxUpMeters: Float = 150
 
-    // Smoothed camera state
+    // Orbit camera state
     var targetYawDeg: Float = 35
     var targetPitchDeg: Float = 30
     var targetDistance: Float = 380
@@ -245,7 +542,17 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
     var smoothDistance: Float = 380
     var smoothFocusEnu: SIMD3<Float> = SIMD3<Float>(0, 0, 50)
 
-    var onCameraSync: ((Float, Float, Float, SIMD3<Float>) -> Void)?
+    // Optional explicit 6-DoF camera pose (used in Street View mode and Solved Photo Localization mode)
+    var freeCameraPose: FreeCameraPose?
+
+    // Live Look Around 360° panorama overlay (when inside a street capture node)
+    var activeStreetPano: ActiveStreetPano?
+    var streetOverlayAlpha: Float = 0.0
+
+    // Query photo overlay (when verifying a solved 6-DoF localization)
+    var queryPhotoTexture: MTLTexture?
+    var queryPhotoAspect: Float = 1.5
+    var queryPhotoAlpha: Float = 0.0
 
     init?(device: MTLDevice) {
         self.device = device
@@ -279,6 +586,55 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
             wireDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
             wireDesc.depthAttachmentPixelFormat = .depth32Float
             self.wirePipeline = try device.makeRenderPipelineState(descriptor: wireDesc)
+
+            let gSkyDesc = MTLRenderPipelineDescriptor()
+            gSkyDesc.vertexFunction = lib.makeFunction(name: "sky_vertex")
+            gSkyDesc.fragmentFunction = lib.makeFunction(name: "gbuffer_sky_fragment")
+            gSkyDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
+            gSkyDesc.colorAttachments[1].pixelFormat = .rgba32Float
+            gSkyDesc.depthAttachmentPixelFormat = .depth32Float
+            self.gbufferSkyPipeline = try device.makeRenderPipelineState(descriptor: gSkyDesc)
+
+            let gMeshDesc = MTLRenderPipelineDescriptor()
+            gMeshDesc.vertexFunction = lib.makeFunction(name: "mesh_vertex")
+            gMeshDesc.fragmentFunction = lib.makeFunction(name: "gbuffer_mesh_fragment")
+            gMeshDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
+            gMeshDesc.colorAttachments[1].pixelFormat = .rgba32Float
+            gMeshDesc.depthAttachmentPixelFormat = .depth32Float
+            self.gbufferMeshPipeline = try device.makeRenderPipelineState(descriptor: gMeshDesc)
+
+            let orbDesc = MTLRenderPipelineDescriptor()
+            orbDesc.vertexFunction = lib.makeFunction(name: "orb_vertex")
+            orbDesc.fragmentFunction = lib.makeFunction(name: "orb_fragment")
+            orbDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
+            orbDesc.colorAttachments[0].isBlendingEnabled = true
+            orbDesc.colorAttachments[0].rgbBlendOperation = .add
+            orbDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+            orbDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+            orbDesc.depthAttachmentPixelFormat = .depth32Float
+            self.orbPipeline = try device.makeRenderPipelineState(descriptor: orbDesc)
+
+            let panoDesc = MTLRenderPipelineDescriptor()
+            panoDesc.vertexFunction = lib.makeFunction(name: "sky_vertex")
+            panoDesc.fragmentFunction = lib.makeFunction(name: "street_pano_fragment")
+            panoDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
+            panoDesc.colorAttachments[0].isBlendingEnabled = true
+            panoDesc.colorAttachments[0].rgbBlendOperation = .add
+            panoDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+            panoDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+            panoDesc.depthAttachmentPixelFormat = .depth32Float
+            self.streetPanoPipeline = try device.makeRenderPipelineState(descriptor: panoDesc)
+
+            let photoDesc = MTLRenderPipelineDescriptor()
+            photoDesc.vertexFunction = lib.makeFunction(name: "sky_vertex")
+            photoDesc.fragmentFunction = lib.makeFunction(name: "photo_overlay_fragment")
+            photoDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
+            photoDesc.colorAttachments[0].isBlendingEnabled = true
+            photoDesc.colorAttachments[0].rgbBlendOperation = .add
+            photoDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+            photoDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+            photoDesc.depthAttachmentPixelFormat = .depth32Float
+            self.photoOverlayPipeline = try device.makeRenderPipelineState(descriptor: photoDesc)
         } catch {
             NSLog("FlyoverMetalRenderer shader compile failed: \(error)")
             return nil
@@ -312,6 +668,14 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
         guard let s = device.makeSamplerState(descriptor: sampDesc) else { return nil }
         self.sampler = s
 
+        let linDesc = MTLSamplerDescriptor()
+        linDesc.minFilter = .linear
+        linDesc.magFilter = .linear
+        linDesc.sAddressMode = .clampToEdge
+        linDesc.tAddressMode = .clampToEdge
+        guard let ls = device.makeSamplerState(descriptor: linDesc) else { return nil }
+        self.linearSampler = ls
+
         let fbDesc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .rgba8Unorm, width: 2, height: 2, mipmapped: false
         )
@@ -328,6 +692,7 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
     }
 
     func snapCamera(yawDeg: Float, pitchDeg: Float, distance: Float, target: SIMD3<Float>) {
+        freeCameraPose = nil
         targetYawDeg = yawDeg
         targetPitchDeg = pitchDeg
         targetDistance = distance
@@ -336,6 +701,79 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
         smoothPitchDeg = pitchDeg
         smoothDistance = distance
         smoothFocusEnu = target
+    }
+
+    func uploadQueryPhoto(cgImage: CGImage?) {
+        guard let cgImage else {
+            queryPhotoTexture = nil
+            return
+        }
+        let w = cgImage.width
+        let h = cgImage.height
+        guard w > 0, h > 0 else { return }
+        var rgba = [UInt8](repeating: 0, count: w * h * 4)
+        guard let ctx = CGContext(
+            data: &rgba,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return }
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm, width: w, height: h, mipmapped: false
+        )
+        desc.usage = .shaderRead
+        guard let tex = device.makeTexture(descriptor: desc) else { return }
+        tex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: rgba, bytesPerRow: w * 4)
+        queryPhotoTexture = tex
+        queryPhotoAspect = Float(w) / Float(h)
+    }
+
+    func makeTexture(rgba: Data, width: Int, height: Int) -> MTLTexture? {
+        guard width > 0, height > 0, rgba.count >= width * height * 4 else { return nil }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm, width: width, height: height, mipmapped: false
+        )
+        desc.usage = .shaderRead
+        guard let tex = device.makeTexture(descriptor: desc) else { return nil }
+        rgba.withUnsafeBytes { ptr in
+            if let base = ptr.baseAddress {
+                tex.replace(
+                    region: MTLRegionMake2D(0, 0, width, height),
+                    mipmapLevel: 0,
+                    withBytes: base,
+                    bytesPerRow: width * 4
+                )
+            }
+        }
+        return tex
+    }
+
+    func uploadStreetNodesIfNeeded(_ nodes: [StreetCaptureNode], revision: UInt64) {
+        guard revision != uploadedStreetRevision else { return }
+        uploadedStreetRevision = revision
+        streetNodesSnapshot = nodes
+        guard !nodes.isEmpty else {
+            streetOrbBuffer = nil
+            streetOrbCount = 0
+            return
+        }
+        let instances = nodes.map { node in
+            OrbInstance(
+                posAndSize: SIMD4<Float>(node.positionEnu.x, node.positionEnu.y, node.positionEnu.z, 11.0),
+                color: SIMD4<Float>(node.colorRgb.x, node.colorRgb.y, node.colorRgb.z, 0.92)
+            )
+        }
+        streetOrbBuffer = device.makeBuffer(
+            bytes: instances,
+            length: MemoryLayout<OrbInstance>.stride * instances.count,
+            options: .storageModeShared
+        )
+        streetOrbCount = instances.count
     }
 
     func uploadTilesIfNeeded(_ tiles: [FfiFlyoverTileMesh], revision: UInt64) {
@@ -411,59 +849,174 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
         }
     }
 
-    private func computeMatrices(aspect: Float) -> (simd_float4x4, simd_float4x4, SIMD3<Float>) {
+    func currentEffectiveCameraPose() -> FreeCameraPose {
+        if let free = freeCameraPose {
+            return free
+        }
         let yaw = smoothYawDeg * .pi / 180.0
         let pitch = max(4.0, min(86.0, smoothPitchDeg)) * .pi / 180.0
         let dist = max(25.0, min(6000.0, smoothDistance))
-
         let fwdH = SIMD3<Float>(sin(yaw), cos(yaw), 0)
-        let eye = smoothFocusEnu
-            - fwdH * (dist * cos(pitch))
-            + SIMD3<Float>(0, 0, dist * sin(pitch))
+        let eye = smoothFocusEnu - fwdH * (dist * cos(pitch)) + SIMD3<Float>(0, 0, dist * sin(pitch))
+        let fwd = normalize(smoothFocusEnu - eye)
+        let right = normalize(cross(fwd, SIMD3<Float>(0, 0, 1)))
+        let up = cross(right, fwd)
+        return FreeCameraPose(eye: eye, forward: fwd, right: right, up: up, fovYDeg: 48.0)
+    }
 
-        let view = lookAt(eye: eye, target: smoothFocusEnu, up: SIMD3<Float>(0, 0, 1))
-        let nearZ = max(1.0, dist * 0.008)
-        let farZ = max(8000.0, dist * 20.0)
-        let proj = perspectiveMetal(fovYRad: 48.0 * .pi / 180.0, aspect: max(aspect, 0.2), near: nearZ, far: farZ)
+    private func computeMatrices(pose: FreeCameraPose, aspect: Float) -> (simd_float4x4, simd_float4x4) {
+        let view = viewMatrix(eye: pose.eye, right: pose.right, up: pose.up, forward: pose.forward)
+        let nearZ: Float = 0.8
+        let farZ: Float = 12_000.0
+        let proj = perspectiveMetal(
+            fovYRad: pose.fovYDeg * .pi / 180.0,
+            aspect: max(aspect, 0.2),
+            near: nearZ,
+            far: farZ
+        )
         let vp = proj * view
-        return (vp, vp.inverse, eye)
+        return (vp, vp.inverse)
+    }
+
+    /// Hit-test the closest visible 3D Look Around capture orb under a view-space click point.
+    func hitTestStreetNode(at viewPoint: CGPoint, viewSize: CGSize) -> StreetCaptureNode? {
+        guard showStreetNodes, freeCameraPose == nil, !streetNodesSnapshot.isEmpty else { return nil }
+        let w = Float(viewSize.width)
+        let h = Float(viewSize.height)
+        guard w > 1, h > 1 else { return nil }
+        let pose = currentEffectiveCameraPose()
+        let (vp, _) = computeMatrices(pose: pose, aspect: w / h)
+
+        // NSView mouse coords have origin at bottom-left -> convert to NDC
+        let clickX = Float(viewPoint.x)
+        let clickY = Float(viewPoint.y)
+
+        var bestNode: StreetCaptureNode?
+        var bestDistSq: Float = 18.0 * 18.0
+        for node in streetNodesSnapshot {
+            let clip = vp * SIMD4<Float>(node.positionEnu.x, node.positionEnu.y, node.positionEnu.z, 1.0)
+            if clip.w <= 1.0 { continue }
+            let ndc = SIMD3<Float>(clip.x, clip.y, clip.z) / clip.w
+            if ndc.z < 0 || ndc.z > 1 || abs(ndc.x) > 1.05 || abs(ndc.y) > 1.05 { continue }
+            let sx = (ndc.x * 0.5 + 0.5) * w
+            let sy = (ndc.y * 0.5 + 0.5) * h
+            let d2 = (sx - clickX) * (sx - clickX) + (sy - clickY) * (sy - clickY)
+            if d2 < bestDistSq {
+                bestDistSq = d2
+                bestNode = node
+            }
+        }
+        return bestNode
+    }
+
+    /// Pick the exact 3D ENU world coordinate under a normalized top-left screen coordinate `(nx, ny)` in `[0, 1]`.
+    func pickWorldPoint(normalizedTopLeftX nx: Float, normalizedTopLeftY ny: Float, aspect: Float) -> SIMD3<Float>? {
+        let w = 640
+        let h = max(240, Int(round(Float(w) / max(aspect, 0.3))))
+        let pose = currentEffectiveCameraPose()
+        guard let gb = renderGBuffer(pose: pose, width: w, height: h, modeOverride: .photogrammetry) else {
+            return nil
+        }
+        let px = max(0, min(w - 1, Int(round(nx * Float(w - 1)))))
+        let py = max(0, min(h - 1, Int(round(ny * Float(h - 1)))))
+        let off = (py * w + px) * 16
+        guard off + 16 <= gb.worldXyzBytes.count else { return nil }
+        return gb.worldXyzBytes.withUnsafeBytes { raw in
+            let v = raw.load(fromByteOffset: off, as: SIMD4<Float>.self)
+            return v.w > 0.5 ? SIMD3<Float>(v.x, v.y, v.z) : nil
+        }
+    }
+
+    private func buildStreetPanoUniforms(
+        pano: ActiveStreetPano,
+        invViewProj: simd_float4x4,
+        alpha: Float
+    ) -> StreetPanoUniforms {
+        let m = pano.stop.enuToRig
+        let r0 = m.count == 9 ? SIMD4<Float>(m[0], m[1], m[2], 0) : SIMD4<Float>(1, 0, 0, 0)
+        let r1 = m.count == 9 ? SIMD4<Float>(m[3], m[4], m[5], 0) : SIMD4<Float>(0, 1, 0, 0)
+        let r2 = m.count == 9 ? SIMD4<Float>(m[6], m[7], m[8], 0) : SIMD4<Float>(0, 0, 1, 0)
+
+        func makeFace(_ idx: Int) -> FaceShaderParams {
+            guard idx < pano.textures.count, pano.textures[idx] != nil,
+                  !pano.stop.faces.isEmpty else { return .empty }
+            let cal = pano.stop.faces.first(where: { Int($0.index) == idx })
+                ?? pano.stop.faces[min(idx, pano.stop.faces.count - 1)]
+            let fovS = cal.fovSDeg * .pi / 180.0
+            let fovH = cal.fovHDeg * .pi / 180.0
+            let cy = cal.cyDeg * .pi / 180.0
+            guard fovS > 0.01, fovH > 0.01 else { return .empty }
+
+            let y = cal.yawDeg * .pi / 180.0
+            let p = cal.pitchDeg * .pi / 180.0
+            let r = cal.rollDeg * .pi / 180.0
+            let fwdY = SIMD3<Double>(sin(y), 0.0, cos(y))
+            let rightY = SIMD3<Double>(cos(y), 0.0, -sin(y))
+            let upY = SIMD3<Double>(0.0, 1.0, 0.0)
+            let fwdP = fwdY * cos(p) + upY * sin(p)
+            let upP = upY * cos(p) - fwdY * sin(p)
+            let rightR = rightY * cos(r) - upP * sin(r)
+            let upR = upP * cos(r) + rightY * sin(r)
+            return FaceShaderParams(
+                right: SIMD4<Float>(Float(rightR.x), Float(rightR.y), Float(rightR.z), 0),
+                up: SIMD4<Float>(Float(upR.x), Float(upR.y), Float(upR.z), 0),
+                forward: SIMD4<Float>(Float(fwdP.x), Float(fwdP.y), Float(fwdP.z), 0),
+                lens: SIMD4<Float>(Float(1.0 / fovS), Float(1.0 / fovH), Float(cy), 1.0)
+            )
+        }
+
+        let anyTex = pano.textures.contains(where: { $0 != nil })
+        return StreetPanoUniforms(
+            enuToRig0: r0,
+            enuToRig1: r1,
+            enuToRig2: r2,
+            face0: makeFace(0),
+            face1: makeFace(1),
+            face2: makeFace(2),
+            face3: makeFace(3),
+            face4: makeFace(4),
+            face5: makeFace(5),
+            invViewProj: invViewProj,
+            blendMeta: SIMD4<Float>(alpha, anyTex ? 1.0 : 0.0, 0, 0)
+        )
     }
 
     private func encodeScene(
         encoder: MTLRenderCommandEncoder,
+        pose: FreeCameraPose,
         width: Float,
-        height: Float
+        height: Float,
+        gbuffer: Bool,
+        modeOverride: FlyoverRenderMode? = nil,
+        includeOverlays: Bool = true
     ) {
         let aspect = width / max(height, 1.0)
-        let (vp, invVp, eye) = computeMatrices(aspect: aspect)
+        let (vp, invVp) = computeMatrices(pose: pose, aspect: aspect)
+        let mode = modeOverride ?? renderMode
 
         let az = sunAzimuthDeg * .pi / 180.0
         let el = sunElevationDeg * .pi / 180.0
-        let sunDir = normalize(SIMD3<Float>(
-            cos(el) * sin(az),
-            cos(el) * cos(az),
-            sin(el)
-        ))
-        let fogDensity: Float = renderMode == .wireframe ? 0.00018 : 0.00028
+        let sunDir = normalize(SIMD3<Float>(cos(el) * sin(az), cos(el) * cos(az), sin(el)))
+        let fogDensity: Float = gbuffer ? 0.00010 : (mode == .wireframe ? 0.00018 : 0.00026)
 
         var u = SceneUniforms(
             viewProj: vp,
             invViewProj: invVp,
-            cameraPosAndFog: SIMD4<Float>(eye.x, eye.y, eye.z, fogDensity),
-            sunDirAndMode: SIMD4<Float>(sunDir.x, sunDir.y, sunDir.z, Float(renderMode.rawValue)),
+            cameraPosAndFog: SIMD4<Float>(pose.eye.x, pose.eye.y, pose.eye.z, fogDensity),
+            sunDirAndMode: SIMD4<Float>(sunDir.x, sunDir.y, sunDir.z, Float(mode.rawValue)),
             elevRangeAndSlice: SIMD4<Float>(minUpMeters, maxUpMeters, 0, 0),
-            viewportSize: SIMD4<Float>(width, height, 0, 0)
+            viewportSize: SIMD4<Float>(width, height, 0, aspect)
         )
 
         // 1. Atmospheric sky dome
-        encoder.setRenderPipelineState(skyPipeline)
+        encoder.setRenderPipelineState(gbuffer ? gbufferSkyPipeline : skyPipeline)
         encoder.setDepthStencilState(skyDepthState)
         encoder.setCullMode(.none)
         encoder.setFragmentBytes(&u, length: MemoryLayout<SceneUniforms>.stride, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
 
-        // 2. Textured 3D photogrammetry pass
-        encoder.setRenderPipelineState(meshPipeline)
+        // 2. Textured 3D photogrammetry mesh pass
+        encoder.setRenderPipelineState(gbuffer ? gbufferMeshPipeline : meshPipeline)
         encoder.setDepthStencilState(meshDepthState)
         encoder.setCullMode(.none)
         encoder.setTriangleFillMode(.fill)
@@ -492,20 +1045,20 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
             }
         }
 
+        if gbuffer { return }
+
         // 3. Optional Edgebreaker wireframe overlay pass
-        if renderMode == .wireframe {
+        if mode == .wireframe {
             encoder.setRenderPipelineState(wirePipeline)
             encoder.setDepthStencilState(wireDepthState)
             encoder.setTriangleFillMode(.lines)
             encoder.setDepthBias(-1.5, slopeScale: -1.5, clamp: -0.002)
-
             for tile in gpuTiles {
                 if !matchesHeightFilter(tile.key.h) { continue }
                 u.elevRangeAndSlice.z = Float(tile.key.h)
                 u.elevRangeAndSlice.w = 1.0
                 encoder.setVertexBytes(&u, length: MemoryLayout<SceneUniforms>.stride, index: 3)
                 encoder.setFragmentBytes(&u, length: MemoryLayout<SceneUniforms>.stride, index: 0)
-
                 for sub in tile.submeshes {
                     encoder.setVertexBuffer(sub.posBuffer, offset: 0, index: 0)
                     encoder.setVertexBuffer(sub.normBuffer, offset: 0, index: 1)
@@ -521,6 +1074,55 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
             }
             encoder.setDepthBias(0, slopeScale: 0, clamp: 0)
             encoder.setTriangleFillMode(.fill)
+        }
+
+        guard includeOverlays else { return }
+
+        // 4. 3D Look Around street capture orbs draped along the roads (when in aerial mode)
+        if showStreetNodes, freeCameraPose == nil, let orbBuf = streetOrbBuffer, streetOrbCount > 0 {
+            encoder.setRenderPipelineState(orbPipeline)
+            encoder.setDepthStencilState(wireDepthState)
+            encoder.setVertexBuffer(orbBuf, offset: 0, index: 0)
+            encoder.setVertexBytes(&u, length: MemoryLayout<SceneUniforms>.stride, index: 1)
+            encoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: streetOrbCount)
+        }
+
+        // 5. Live Look Around 360° panorama overlay blended in locked ENU sync
+        if let pano = activeStreetPano, streetOverlayAlpha > 0.005 {
+            var pu = buildStreetPanoUniforms(pano: pano, invViewProj: invVp, alpha: streetOverlayAlpha)
+            encoder.setRenderPipelineState(streetPanoPipeline)
+            encoder.setDepthStencilState(skyDepthState)
+            encoder.setFragmentBytes(&pu, length: MemoryLayout<StreetPanoUniforms>.stride, index: 0)
+            for i in 0..<6 {
+                let tex = (i < pano.textures.count ? pano.textures[i] : nil) ?? fallbackTexture
+                encoder.setFragmentTexture(tex, index: i)
+            }
+            encoder.setFragmentSamplerState(linearSampler, index: 0)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        }
+
+        // 6. Query photo verification overlay (when viewing a solved 6-DoF localization)
+        if let photoTex = queryPhotoTexture, queryPhotoAlpha > 0.005 {
+            let vpAspect = aspect
+            let scaleX: Float
+            let scaleY: Float
+            if queryPhotoAspect > vpAspect {
+                scaleX = 1.0
+                scaleY = vpAspect / queryPhotoAspect
+            } else {
+                scaleX = queryPhotoAspect / vpAspect
+                scaleY = 1.0
+            }
+            var pu = PhotoOverlayUniforms(
+                uvScaleOffset: SIMD4<Float>(scaleX, scaleY, (1.0 - scaleX) * 0.5, (1.0 - scaleY) * 0.5),
+                alphaMeta: SIMD4<Float>(queryPhotoAlpha, 0, 0, 0)
+            )
+            encoder.setRenderPipelineState(photoOverlayPipeline)
+            encoder.setDepthStencilState(skyDepthState)
+            encoder.setFragmentBytes(&pu, length: MemoryLayout<PhotoOverlayUniforms>.stride, index: 0)
+            encoder.setFragmentTexture(photoTex, index: 0)
+            encoder.setFragmentSamplerState(linearSampler, index: 0)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         }
     }
 
@@ -539,12 +1141,11 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
         let dt = Float(min(max(now - lastFrameTime, 1.0 / 240.0), 0.1))
         lastFrameTime = now
 
-        if autoOrbit {
+        if autoOrbit && freeCameraPose == nil {
             targetYawDeg += 8.0 * dt
             if targetYawDeg > 360 { targetYawDeg -= 360 }
         }
 
-        // Exponential critically-smooth camera damping
         let alpha = 1.0 - exp(-dt * 18.0)
         smoothYawDeg += (targetYawDeg - smoothYawDeg) * alpha
         smoothPitchDeg += (targetPitchDeg - smoothPitchDeg) * alpha
@@ -559,14 +1160,141 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
         }
 
         let sz = view.drawableSize
-        encodeScene(encoder: encoder, width: Float(sz.width), height: Float(sz.height))
+        let pose = currentEffectiveCameraPose()
+        encodeScene(encoder: encoder, pose: pose, width: Float(sz.width), height: Float(sz.height), gbuffer: false)
         encoder.endEncoding()
         cmdBuf.present(drawable)
         cmdBuf.commit()
     }
 
-    /// Headless offscreen PNG renderer for automated visual verification (`--render-preview`).
-    func renderPreviewPNG(width: Int, height: Int, to url: URL) throws {
+    /// Dual-target offscreen Metal render returning BOTH RGB and exact per-pixel ENU World-XYZ (`rgba32Float`).
+    func renderGBuffer(
+        pose: FreeCameraPose,
+        width: Int,
+        height: Int,
+        modeOverride: FlyoverRenderMode? = .photogrammetry
+    ) -> MetalGBufferCapture? {
+        let colorDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false
+        )
+        colorDesc.usage = [.renderTarget, .shaderRead]
+        colorDesc.storageMode = .managed
+
+        let xyzDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba32Float, width: width, height: height, mipmapped: false
+        )
+        xyzDesc.usage = [.renderTarget, .shaderRead]
+        xyzDesc.storageMode = .managed
+
+        let depthDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .depth32Float, width: width, height: height, mipmapped: false
+        )
+        depthDesc.usage = .renderTarget
+        depthDesc.storageMode = .private
+
+        guard let colorTex = device.makeTexture(descriptor: colorDesc),
+              let xyzTex = device.makeTexture(descriptor: xyzDesc),
+              let depthTex = device.makeTexture(descriptor: depthDesc),
+              let cmdBuf = commandQueue.makeCommandBuffer() else {
+            return nil
+        }
+
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = colorTex
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.08, green: 0.12, blue: 0.20, alpha: 1.0)
+
+        pass.colorAttachments[1].texture = xyzTex
+        pass.colorAttachments[1].loadAction = .clear
+        pass.colorAttachments[1].storeAction = .store
+        pass.colorAttachments[1].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+
+        pass.depthAttachment.texture = depthTex
+        pass.depthAttachment.loadAction = .clear
+        pass.depthAttachment.storeAction = .dontCare
+        pass.depthAttachment.clearDepth = 1.0
+
+        guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: pass) else { return nil }
+        encodeScene(
+            encoder: enc,
+            pose: pose,
+            width: Float(width),
+            height: Float(height),
+            gbuffer: true,
+            modeOverride: modeOverride,
+            includeOverlays: false
+        )
+        enc.endEncoding()
+
+        if let blit = cmdBuf.makeBlitCommandEncoder() {
+            blit.synchronize(resource: colorTex)
+            blit.synchronize(resource: xyzTex)
+            blit.endEncoding()
+        }
+        cmdBuf.commit()
+        cmdBuf.waitUntilCompleted()
+
+        var bgra = [UInt8](repeating: 0, count: width * height * 4)
+        colorTex.getBytes(&bgra, bytesPerRow: width * 4, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+        var rgba = [UInt8](repeating: 0, count: bgra.count)
+        for i in stride(from: 0, to: bgra.count, by: 4) {
+            rgba[i]     = bgra[i + 2]
+            rgba[i + 1] = bgra[i + 1]
+            rgba[i + 2] = bgra[i]
+            rgba[i + 3] = 255
+        }
+
+        var xyzData = Data(count: width * height * 16)
+        xyzData.withUnsafeMutableBytes { ptr in
+            if let base = ptr.baseAddress {
+                xyzTex.getBytes(base, bytesPerRow: width * 16, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+            }
+        }
+
+        var validCount = 0
+        var sampledDepths: [Float] = []
+        sampledDepths.reserveCapacity(1024)
+        let stridePixels = max(1, (width * height) / 1024)
+        xyzData.withUnsafeBytes { ptr in
+            let floats = ptr.bindMemory(to: Float.self)
+            let totalPix = width * height
+            for p in 0..<totalPix {
+                let base = p * 4
+                if floats[base + 3] > 0.5 {
+                    validCount += 1
+                    if p % stridePixels == 0 {
+                        let d = length(SIMD3<Float>(floats[base], floats[base + 1], floats[base + 2]) - pose.eye)
+                        if d.isFinite { sampledDepths.append(d) }
+                    }
+                }
+            }
+        }
+        sampledDepths.sort()
+        let p25Depth = sampledDepths.isEmpty ? 0 : sampledDepths[sampledDepths.count / 4]
+        let validFrac = Float(validCount) / Float(max(width * height, 1))
+
+        let rgbaData = Data(rgba)
+        guard let cg = cgImageFromRgba(rgbaData, width: width, height: height) else { return nil }
+        return MetalGBufferCapture(
+            width: width,
+            height: height,
+            rgba: rgbaData,
+            worldXyzBytes: xyzData,
+            validFraction: validFrac,
+            nearDepthP25: p25Depth,
+            cgImage: cg
+        )
+    }
+
+    /// Headless offscreen PNG renderer (supports current overlays including Look Around & Query Photo!).
+    func renderPreviewPNG(
+        width: Int,
+        height: Int,
+        to url: URL,
+        poseOverride: FreeCameraPose? = nil,
+        includeOverlays: Bool = true
+    ) throws {
         let colorDesc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false
         )
@@ -598,7 +1326,15 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
         guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: pass) else {
             throw NSError(domain: "Flyover3D", code: 2)
         }
-        encodeScene(encoder: enc, width: Float(width), height: Float(height))
+        let pose = poseOverride ?? currentEffectiveCameraPose()
+        encodeScene(
+            encoder: enc,
+            pose: pose,
+            width: Float(width),
+            height: Float(height),
+            gbuffer: false,
+            includeOverlays: includeOverlays
+        )
         enc.endEncoding()
 
         if let blit = cmdBuf.makeBlitCommandEncoder() {
@@ -610,7 +1346,6 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
 
         var bgra = [UInt8](repeating: 0, count: width * height * 4)
         colorTex.getBytes(&bgra, bytesPerRow: width * 4, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
-        // Swizzle BGRA -> RGBA
         var rgba = [UInt8](repeating: 0, count: bgra.count)
         for i in stride(from: 0, to: bgra.count, by: 4) {
             rgba[i]     = bgra[i + 2]
@@ -618,40 +1353,49 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
             rgba[i + 2] = bgra[i]
             rgba[i + 3] = 255
         }
-
-        guard let provider = CGDataProvider(data: Data(rgba) as CFData),
-              let cg = CGImage(
-                  width: width,
-                  height: height,
-                  bitsPerComponent: 8,
-                  bitsPerPixel: 32,
-                  bytesPerRow: width * 4,
-                  space: CGColorSpaceCreateDeviceRGB(),
-                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
-                  provider: provider,
-                  decode: nil,
-                  shouldInterpolate: false,
-                  intent: .defaultIntent
-              ) else {
+        guard let cg = cgImageFromRgba(Data(rgba), width: width, height: height) else {
             throw NSError(domain: "Flyover3D", code: 3)
         }
-        let rep = NSBitmapImageRep(cgImage: cg)
-        guard let png = rep.representation(using: .png, properties: [:]) else {
-            throw NSError(domain: "Flyover3D", code: 4)
-        }
-        try png.write(to: url)
+        try writeCGImagePNG(cg, to: url)
     }
 }
 
-private func lookAt(eye: SIMD3<Float>, target: SIMD3<Float>, up: SIMD3<Float>) -> simd_float4x4 {
-    let f = normalize(target - eye)
-    let r = normalize(cross(f, up))
-    let u = cross(r, f)
-    return simd_float4x4(columns: (
-        SIMD4<Float>(r.x, u.x, -f.x, 0),
-        SIMD4<Float>(r.y, u.y, -f.y, 0),
-        SIMD4<Float>(r.z, u.z, -f.z, 0),
-        SIMD4<Float>(-dot(r, eye), -dot(u, eye), dot(f, eye), 1)
+func cgImageFromRgba(_ rgba: Data, width: Int, height: Int) -> CGImage? {
+    guard let provider = CGDataProvider(data: rgba as CFData) else { return nil }
+    return CGImage(
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bitsPerPixel: 32,
+        bytesPerRow: width * 4,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+        provider: provider,
+        decode: nil,
+        shouldInterpolate: false,
+        intent: .defaultIntent
+    )
+}
+
+func writeCGImagePNG(_ cgImage: CGImage, to url: URL) throws {
+    let rep = NSBitmapImageRep(cgImage: cgImage)
+    guard let png = rep.representation(using: .png, properties: [:]) else {
+        throw NSError(domain: "Flyover3D", code: 4, userInfo: [NSLocalizedDescriptionKey: "PNG encode failed"])
+    }
+    try png.write(to: url)
+}
+
+private func viewMatrix(
+    eye: SIMD3<Float>,
+    right: SIMD3<Float>,
+    up: SIMD3<Float>,
+    forward: SIMD3<Float>
+) -> simd_float4x4 {
+    simd_float4x4(columns: (
+        SIMD4<Float>(right.x, up.x, -forward.x, 0),
+        SIMD4<Float>(right.y, up.y, -forward.y, 0),
+        SIMD4<Float>(right.z, up.z, -forward.z, 0),
+        SIMD4<Float>(-dot(right, eye), -dot(up, eye), dot(forward, eye), 1)
     ))
 }
 
@@ -674,14 +1418,41 @@ final class FlyoverMTKView: MTKView {
     weak var flyoverRenderer: FlyoverMetalRenderer?
     weak var store: FlyoverStore?
     private var lastDrag: NSPoint?
+    private var dragDownPoint: NSPoint?
+    private var didDrag: Bool = false
 
     override var acceptsFirstResponder: Bool { true }
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
-        lastDrag = convert(event.locationInWindow, from: nil)
+        let pt = convert(event.locationInWindow, from: nil)
+        lastDrag = pt
+        dragDownPoint = pt
+        didDrag = false
         if let store, store.autoOrbit {
             store.autoOrbit = false
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        defer { dragDownPoint = nil }
+        guard !didDrag, let renderer = flyoverRenderer, let store else { return }
+        let pt = convert(event.locationInWindow, from: nil)
+
+        // Manual 3D landmark picking mode (for 4-point Locate Photo precision solver)
+        if store.isPicking3DLandmark {
+            let nx = Float(pt.x / max(bounds.width, 1))
+            let ny = Float(1.0 - pt.y / max(bounds.height, 1))
+            let aspect = Float(bounds.width / max(bounds.height, 1))
+            if let worldPt = renderer.pickWorldPoint(normalizedTopLeftX: nx, normalizedTopLeftY: ny, aspect: aspect) {
+                store.recordPicked3DLandmark(worldPt)
+            }
+            return
+        }
+
+        // Click on any 3D Look Around street orb -> swoop into street level!
+        if let hit = renderer.hitTestStreetNode(at: pt, viewSize: bounds.size) {
+            store.enterStreetNode(hit)
         }
     }
 
@@ -702,12 +1473,27 @@ final class FlyoverMTKView: MTKView {
     }
 
     private func handleDrag(event: NSEvent, forcePan: Bool) {
-        guard let renderer = flyoverRenderer else { return }
+        guard let renderer = flyoverRenderer, let store else { return }
         let pt = convert(event.locationInWindow, from: nil)
         defer { lastDrag = pt }
         guard let prev = lastDrag else { return }
         let dx = Float(pt.x - prev.x)
         let dy = Float(pt.y - prev.y)
+        if let down = dragDownPoint, hypot(pt.x - down.x, pt.y - down.y) > 4.0 {
+            didDrag = true
+        }
+
+        // In Street View / Free Camera mode: drag rotates head smoothly in 360°
+        if let free = renderer.freeCameraPose {
+            let newYaw = free.yawDeg - dx * 0.25
+            let newPitch = max(-75.0, min(80.0, free.pitchDeg - dy * 0.22))
+            let updated = FreeCameraPose.fromYawPitchRoll(
+                eye: free.eye, yawDeg: newYaw, pitchDeg: newPitch, fovYDeg: free.fovYDeg
+            )
+            renderer.freeCameraPose = updated
+            store.freeCameraPose = updated
+            return
+        }
 
         if forcePan {
             let yaw = renderer.targetYawDeg * .pi / 180.0
@@ -724,14 +1510,33 @@ final class FlyoverMTKView: MTKView {
     }
 
     override func scrollWheel(with event: NSEvent) {
-        guard let renderer = flyoverRenderer else { return }
+        guard let renderer = flyoverRenderer, let store else { return }
+        if var free = renderer.freeCameraPose {
+            // Scroll adjusts FOV in street/localized mode; scrolling far out exits back to aerial!
+            let delta = Float(event.scrollingDeltaY) * (event.hasPreciseScrollingDeltas ? 0.12 : 1.0)
+            let nextFov = free.fovYDeg - delta
+            if nextFov > 92.0 && store.activeStreetPano != nil {
+                store.exitStreetView()
+                return
+            }
+            free.fovYDeg = max(20.0, min(88.0, nextFov))
+            renderer.freeCameraPose = free
+            store.freeCameraPose = free
+            return
+        }
         let factor = exp(-Float(event.scrollingDeltaY) * (event.hasPreciseScrollingDeltas ? 0.008 : 0.06))
         renderer.targetDistance = max(30.0, min(5000.0, renderer.targetDistance * factor))
         syncBackToStore()
     }
 
     override func magnify(with event: NSEvent) {
-        guard let renderer = flyoverRenderer else { return }
+        guard let renderer = flyoverRenderer, let store else { return }
+        if var free = renderer.freeCameraPose {
+            free.fovYDeg = max(20.0, min(88.0, free.fovYDeg * exp(-Float(event.magnification) * 0.8)))
+            renderer.freeCameraPose = free
+            store.freeCameraPose = free
+            return
+        }
         let factor = exp(-Float(event.magnification) * 1.4)
         renderer.targetDistance = max(30.0, min(5000.0, renderer.targetDistance * factor))
         syncBackToStore()
@@ -741,6 +1546,16 @@ final class FlyoverMTKView: MTKView {
         guard let renderer = flyoverRenderer, let store else {
             super.keyDown(with: event)
             return
+        }
+        if event.keyCode == 53 { // Escape exits street view / localization overlay
+            if store.activeStreetPano != nil {
+                store.exitStreetView()
+                return
+            }
+            if store.freeCameraPose != nil {
+                store.clearLocalizationOverlay()
+                return
+            }
         }
         let ch = event.charactersIgnoringModifiers?.lowercased() ?? ""
         let yaw = renderer.targetYawDeg * .pi / 180.0
@@ -762,6 +1577,8 @@ final class FlyoverMTKView: MTKView {
         case "q":
             renderer.targetFocusEnu.z = max(-20, renderer.targetFocusEnu.z - step * 0.5)
         case "r":
+            store.exitStreetView()
+            store.clearLocalizationOverlay()
             store.resetCamera()
             renderer.snapCamera(
                 yawDeg: store.cameraYawDeg,
@@ -773,21 +1590,16 @@ final class FlyoverMTKView: MTKView {
         case " ":
             store.autoOrbit.toggle()
             return
-        case "1":
-            store.renderMode = .photogrammetry
-            return
-        case "2":
-            store.renderMode = .xrayOctree
-            return
-        case "3":
-            store.renderMode = .wireframe
-            return
-        case "4":
-            store.renderMode = .elevation
-            return
+        case "1": store.renderMode = .photogrammetry; return
+        case "2": store.renderMode = .xrayOctree; return
+        case "3": store.renderMode = .wireframe; return
+        case "4": store.renderMode = .elevation; return
         case "h":
             let nextRaw = (store.heightFilter.rawValue + 1) % FlyoverHeightFilter.allCases.count
             store.heightFilter = FlyoverHeightFilter(rawValue: nextRaw) ?? .all
+            return
+        case "l":
+            store.showStreetNodes.toggle()
             return
         case "m":
             store.showMapSidebar.toggle()
@@ -815,6 +1627,7 @@ struct FlyoverMetalViewport: NSViewRepresentable {
         var renderer: FlyoverMetalRenderer?
         var lastAnchorLat: Double = .nan
         var lastAnchorLon: Double = .nan
+        var lastPhotoRevision: UInt64 = 0
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -844,6 +1657,7 @@ struct FlyoverMetalViewport: NSViewRepresentable {
         context.coordinator.renderer = renderer
         context.coordinator.lastAnchorLat = store.anchorLat
         context.coordinator.lastAnchorLon = store.anchorLon
+        store.attachRenderer(renderer)
         return view
     }
 
@@ -853,14 +1667,23 @@ struct FlyoverMetalViewport: NSViewRepresentable {
         renderer.renderMode = store.renderMode
         renderer.heightFilter = store.heightFilter
         renderer.autoOrbit = store.autoOrbit
+        renderer.showStreetNodes = store.showStreetNodes
         renderer.sunAzimuthDeg = store.sunAzimuthDeg
         renderer.sunElevationDeg = store.sunElevationDeg
+        renderer.freeCameraPose = store.freeCameraPose
+        renderer.activeStreetPano = store.activeStreetPano
+        renderer.streetOverlayAlpha = store.streetOverlayAlpha
+        renderer.queryPhotoAlpha = store.queryPhotoOverlayAlpha
+
+        if context.coordinator.lastPhotoRevision != store.queryPhotoRevision {
+            context.coordinator.lastPhotoRevision = store.queryPhotoRevision
+            renderer.uploadQueryPhoto(cgImage: store.queryPhotoImage)
+        }
 
         let span = store.elevationSpanMeters
         renderer.minUpMeters = span.0
         renderer.maxUpMeters = span.1
 
-        // Snap camera when switching cities/presets
         if context.coordinator.lastAnchorLat != store.anchorLat
             || context.coordinator.lastAnchorLon != store.anchorLon {
             context.coordinator.lastAnchorLat = store.anchorLat
@@ -874,5 +1697,6 @@ struct FlyoverMetalViewport: NSViewRepresentable {
         }
 
         renderer.uploadTilesIfNeeded(store.loadedTiles, revision: store.sceneRevision)
+        renderer.uploadStreetNodesIfNeeded(store.streetNodes, revision: store.streetNodesRevision)
     }
 }

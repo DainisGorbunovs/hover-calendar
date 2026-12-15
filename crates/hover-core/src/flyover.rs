@@ -275,6 +275,35 @@ impl EnuFrame {
         let u = dx * self.up_axis[0] + dy * self.up_axis[1] + dz * self.up_axis[2];
         [e as f32, n as f32, u as f32]
     }
+
+    #[inline]
+    pub fn enu_to_ecef(&self, enu: [f64; 3]) -> [f64; 3] {
+        [
+            self.anchor_ecef[0]
+                + enu[0] * self.east_axis[0]
+                + enu[1] * self.north_axis[0]
+                + enu[2] * self.up_axis[0],
+            self.anchor_ecef[1]
+                + enu[0] * self.east_axis[1]
+                + enu[1] * self.north_axis[1]
+                + enu[2] * self.up_axis[1],
+            self.anchor_ecef[2]
+                + enu[0] * self.east_axis[2]
+                + enu[1] * self.north_axis[2]
+                + enu[2] * self.up_axis[2],
+        ]
+    }
+
+    #[inline]
+    pub fn enu_to_lla(&self, enu: [f64; 3]) -> (f64, f64, f64) {
+        let ecef = self.enu_to_ecef(enu);
+        ecef_to_lla(ecef[0], ecef[1], ecef[2])
+    }
+
+    #[inline]
+    pub fn lla_to_enu(&self, lat_deg: f64, lon_deg: f64, alt_m: f64) -> [f32; 3] {
+        self.ecef_to_enu(lla_to_ecef(lat_deg, lon_deg, alt_m))
+    }
 }
 
 impl C3mTile {

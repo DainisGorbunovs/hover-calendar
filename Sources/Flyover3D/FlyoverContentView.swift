@@ -1,5 +1,7 @@
+import AppKit
 import HoverCalendarKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct FlyoverContentView: View {
     @ObservedObject var store: FlyoverStore
@@ -11,8 +13,28 @@ struct FlyoverContentView: View {
                 FlyoverMetalViewport(store: store)
                     .ignoresSafeArea(.all, edges: .top)
 
-                // Top HUD bar
-                VStack {
+                // Crosshair cue when picking a 3D landmark for manual 4-point PnP
+                if store.isPicking3DLandmark {
+                    VStack {
+                        HStack(spacing: 8) {
+                            Image(systemName: "scope")
+                                .foregroundStyle(.orange)
+                            Text("Click matching landmark #\((store.pendingManualPairIndex ?? 0) + 1) directly on the 3D city")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.white)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Color.black.opacity(0.78), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.orange.opacity(0.85), lineWidth: 1.5))
+                        .padding(.top, 84)
+                        Spacer()
+                    }
+                    .allowsHitTesting(false)
+                }
+
+                // Floating HUD overlays
+                VStack(spacing: 0) {
                     HStack(alignment: .top, spacing: 10) {
                         locationBadge
                         Spacer()
@@ -21,7 +43,21 @@ struct FlyoverContentView: View {
                     .padding(.horizontal, 14)
                     .padding(.top, 12)
 
+                    HStack(alignment: .top) {
+                        if store.showLocatePanel {
+                            locatePhotoDrawer
+                                .padding(.leading, 14)
+                                .padding(.top, 10)
+                        }
+                        Spacer()
+                    }
+
                     Spacer()
+
+                    if store.activeStreetPano != nil || store.streetLoadingStatus != nil {
+                        streetViewBar
+                            .padding(.bottom, 8)
+                    }
 
                     if let notice = store.exportNotice {
                         Text(notice)
@@ -39,7 +75,7 @@ struct FlyoverContentView: View {
                         .padding(.bottom, 12)
                 }
             }
-            .frame(minWidth: 720, minHeight: 540)
+            .frame(minWidth: 740, minHeight: 560)
 
             if store.showMapSidebar {
                 sidebar
@@ -49,6 +85,10 @@ struct FlyoverContentView: View {
         .background(Color(red: 0.07, green: 0.09, blue: 0.14))
         .preferredColorScheme(.dark)
     }
+
+    // -----------------------------------------------------------------------
+    // Top-left location badge
+    // -----------------------------------------------------------------------
 
     private var locationBadge: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -77,7 +117,7 @@ struct FlyoverContentView: View {
                 }
             }
 
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Text(store.statusText)
                     .font(.system(size: 10.5))
                     .foregroundStyle(.white.opacity(0.72))
@@ -89,6 +129,14 @@ struct FlyoverContentView: View {
                         .padding(.vertical, 1.5)
                         .background(Color.orange, in: Capsule())
                 }
+                if !store.streetNodes.isEmpty {
+                    Text("\(store.streetNodes.count) street orbs")
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.cyan)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(Color.cyan.opacity(0.18), in: Capsule())
+                }
             }
         }
         .padding(.horizontal, 12)
@@ -99,6 +147,10 @@ struct FlyoverContentView: View {
                 .strokeBorder(.white.opacity(0.14), lineWidth: 1)
         )
     }
+
+    // -----------------------------------------------------------------------
+    // Top-right toolbar cluster
+    // -----------------------------------------------------------------------
 
     private var controlsCluster: some View {
         VStack(alignment: .trailing, spacing: 7) {
@@ -127,7 +179,7 @@ struct FlyoverContentView: View {
                 .background(.ultraThinMaterial, in: Capsule())
                 .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 1))
 
-                // 4D Octree height slice filter (All / h=0 / h>0)
+                // 4D Octree height slice filter
                 HStack(spacing: 2) {
                     ForEach(FlyoverHeightFilter.allCases) { flt in
                         Button {
@@ -152,6 +204,24 @@ struct FlyoverContentView: View {
 
                 // Action icon buttons
                 HStack(spacing: 4) {
+                    iconButton(
+                        systemName: "camera.viewfinder",
+                        active: store.showLocatePanel,
+                        help: "6-DoF Locate Photo (Vision + World-XYZ RANSAC PnP)"
+                    ) {
+                        store.showLocatePanel.toggle()
+                    }
+                    iconButton(
+                        systemName: "binoculars.fill",
+                        active: store.showStreetNodes || store.activeStreetPano != nil,
+                        help: "Toggle Look Around 3D street orbs (L) — click any glowing orb on a road to enter Street View"
+                    ) {
+                        if store.activeStreetPano != nil {
+                            store.exitStreetView()
+                        } else {
+                            store.showStreetNodes.toggle()
+                        }
+                    }
                     iconButton(
                         systemName: store.autoOrbit ? "pause.circle.fill" : "arrow.triangle.2.circlepath.circle",
                         active: store.autoOrbit,
@@ -181,6 +251,21 @@ struct FlyoverContentView: View {
 
             // Detail Zoom & Grid Radius row
             HStack(spacing: 6) {
+                if !store.streetNodes.isEmpty && store.activeStreetPano == nil {
+                    Button {
+                        store.enterNearestStreetNode()
+                    } label: {
+                        Label("Drop to Street", systemImage: "figure.walk")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.cyan)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4.5)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(Capsule().strokeBorder(.cyan.opacity(0.35), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                }
+
                 HStack(spacing: 3) {
                     Text("LOD")
                         .font(.system(size: 10, weight: .semibold))
@@ -238,6 +323,249 @@ struct FlyoverContentView: View {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // Unified Sky-to-Street Look Around Blend Bar
+    // -----------------------------------------------------------------------
+
+    private var streetViewBar: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "binoculars.fill")
+                .foregroundStyle(.cyan)
+            Text(store.streetLoadingStatus ?? "Street View")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(.white)
+
+            HStack(spacing: 6) {
+                Text("3D")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.7))
+                Slider(value: Binding(
+                    get: { Double(store.streetOverlayAlpha) },
+                    set: { store.streetOverlayAlpha = Float($0) }
+                ), in: 0...1)
+                .frame(width: 120)
+                Text("Look Around")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.cyan)
+            }
+
+            Button {
+                store.exitStreetView()
+            } label: {
+                Text("Back to Sky")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Color.white, in: Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial.opacity(0.95), in: Capsule())
+        .overlay(Capsule().strokeBorder(.cyan.opacity(0.4), lineWidth: 1))
+    }
+
+    // -----------------------------------------------------------------------
+    // 6-DoF "Locate Photo…" Floating Drawer
+    // -----------------------------------------------------------------------
+
+    private var locatePhotoDrawer: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("6-DoF Photo Localizer", systemImage: "camera.viewfinder")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                Spacer()
+                Button {
+                    store.showLocatePanel = false
+                    store.isPicking3DLandmark = false
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.white.opacity(0.6))
+                }
+                .buttonStyle(.plain)
+            }
+
+            HStack(spacing: 6) {
+                Button {
+                    store.pickQueryPhotoFromDisk()
+                } label: {
+                    Label(store.queryPhotoImage == nil ? "Choose Photo…" : "Change Photo…", systemImage: "photo")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.cyan, in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                if store.queryPhotoImage != nil {
+                    Button {
+                        store.runAutomaticLocalization()
+                    } label: {
+                        HStack(spacing: 4) {
+                            if store.isLocalizing {
+                                ProgressView().controlSize(.small).scaleEffect(0.65)
+                            }
+                            Text("Auto-Locate")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.orange, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(store.isLocalizing)
+                }
+            }
+
+            // Interactive photo canvas for inspecting & pinning manual 2D->3D landmarks
+            if let cg = store.queryPhotoImage {
+                let nsImage = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Click landmark corners on photo, then click matching corners on 3D city (4+ pins = exact PnP):")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.white.opacity(0.65))
+
+                    GeometryReader { geo in
+                        ZStack(alignment: .topLeading) {
+                            Image(nsImage: nsImage)
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                                .frame(width: geo.size.width, height: geo.size.height)
+                                .clipped()
+                                .contentShape(Rectangle())
+                                .gesture(
+                                    DragGesture(minimumDistance: 0)
+                                        .onEnded { val in
+                                            let nx = max(0, min(1, val.location.x / max(geo.size.width, 1)))
+                                            let ny = max(0, min(1, val.location.y / max(geo.size.height, 1)))
+                                            store.addPhotoLandmark(normX: nx, normY: ny)
+                                        }
+                                )
+
+                            ForEach(Array(store.manualPairs.enumerated()), id: \.element.id) { idx, pair in
+                                let px = pair.photoNormX * geo.size.width
+                                let py = pair.photoNormY * geo.size.height
+                                Text("\(idx + 1)")
+                                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(.black)
+                                    .frame(width: 16, height: 16)
+                                    .background(pair.worldEnu != nil ? Color.green : Color.orange, in: Circle())
+                                    .overlay(Circle().strokeBorder(.white, lineWidth: 1))
+                                    .position(x: px, y: py)
+                            }
+                        }
+                    }
+                    .frame(height: 155)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.white.opacity(0.18), lineWidth: 1))
+
+                    HStack(spacing: 6) {
+                        let ready = store.manualPairs.filter { $0.worldEnu != nil }.count
+                        Button {
+                            store.solveManualLocalization()
+                        } label: {
+                            Text("Solve 6-DoF (\(ready) pins)")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(ready >= 4 ? .black : .white.opacity(0.45))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(ready >= 4 ? Color.green : Color.white.opacity(0.1), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(ready < 4)
+
+                        if !store.manualPairs.isEmpty {
+                            Button("Clear Pins") {
+                                store.manualPairs = []
+                                store.isPicking3DLandmark = false
+                                store.pendingManualPairIndex = nil
+                            }
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.white.opacity(0.7))
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+
+            if let status = store.localizeStatus {
+                Text(status)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.white.opacity(0.82))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let res = store.localizationResult {
+                Divider().background(.white.opacity(0.15))
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Solved 6-DoF Camera Pose")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(.green)
+                        Spacer()
+                        Text("\(res.elapsedMs) ms")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.6))
+                    }
+                    Text(String(format: "Pos:   %.6f°, %.6f°", res.solved.lat, res.solved.lon))
+                        .font(.system(size: 10.5, design: .monospaced))
+                    HStack(spacing: 8) {
+                        Text(String(format: "Alt:   %.1f m WGS84", res.solved.altWgs84M))
+                            .font(.system(size: 10.5, design: .monospaced))
+                        if let fl = res.estimatedFloor {
+                            Text("≈ Floor \(fl)")
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .foregroundStyle(.black)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.orange, in: Capsule())
+                        }
+                    }
+                    Text(String(
+                        format: "Angle: Yaw %.1f° · Pitch %.1f° · Roll %.1f°",
+                        res.solved.yawDeg, res.solved.pitchDeg, res.solved.rollDeg
+                    ))
+                    .font(.system(size: 10.5, design: .monospaced))
+                    Text(String(format: "Lens:  vFOV %.1f° · RMSE %.2f px", res.solved.fovYDeg, res.solved.reprojRmsePx))
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.cyan)
+
+                    HStack(spacing: 6) {
+                        Text("Overlay")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.white.opacity(0.75))
+                        Slider(value: Binding(
+                            get: { Double(store.queryPhotoOverlayAlpha) },
+                            set: { store.queryPhotoOverlayAlpha = Float($0) }
+                        ), in: 0...1)
+                        Button("Exit") {
+                            store.clearLocalizationOverlay()
+                        }
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.white, in: Capsule())
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.top, 2)
+                }
+            }
+        }
+        .padding(12)
+        .frame(width: 295)
+        .background(.ultraThinMaterial.opacity(0.95), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(.white.opacity(0.16), lineWidth: 1)
+        )
+    }
+
     private func iconButton(
         systemName: String,
         active: Bool,
@@ -287,7 +615,7 @@ struct FlyoverContentView: View {
             .background(.ultraThinMaterial.opacity(0.85), in: Capsule())
             .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 1))
 
-            Text("Drag: Orbit · Shift/Right-Drag: Pan · Scroll/Pinch: Zoom · WASD/QE: Fly · 1–4: Mode · H: h-Slice · Space: Orbit · R: Reset")
+            Text("Drag: Orbit · Shift/Right-Drag: Pan · Scroll/Pinch: Zoom · Click Street Orb: Look Around · L: Street Orbs · 1–4: Mode · H: h-Slice · Esc: Back")
                 .font(.system(size: 10))
                 .foregroundStyle(.white.opacity(0.58))
                 .padding(.horizontal, 10)
@@ -322,7 +650,6 @@ struct FlyoverContentView: View {
 
             FlyoverMapView(store: store, mapStyleIndex: $mapStyleIndex)
 
-            // Loaded tiles breakdown
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Text("Loaded 4D Octree Tiles")

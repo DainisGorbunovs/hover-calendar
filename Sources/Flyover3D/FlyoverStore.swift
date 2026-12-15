@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import HoverCalendarKit
+import UniformTypeIdentifiers
 import simd
 
 struct FlyoverPreset: Identifiable, Hashable {
@@ -143,6 +144,9 @@ enum FlyoverHeightFilter: Int, CaseIterable, Identifiable {
 @MainActor
 final class FlyoverStore: ObservableObject {
     private let client: FfiLiveFlyoverClient?
+    private let muninClient: FfiLiveMuninClient?
+    let localizer = FlyoverLocalizer()
+    weak var renderer: FlyoverMetalRenderer?
 
     @Published var anchorLat: Double = FlyoverPreset.curated[0].lat
     @Published var anchorLon: Double = FlyoverPreset.curated[0].lon
@@ -155,14 +159,38 @@ final class FlyoverStore: ObservableObject {
     @Published var heightFilter: FlyoverHeightFilter = .all
     @Published var autoOrbit: Bool = false
     @Published var showMapSidebar: Bool = true
+    @Published var showStreetNodes: Bool = true
     @Published var sunAzimuthDeg: Float = 215
     @Published var sunElevationDeg: Float = 42
 
-    // Camera state (ENU: +X = East, +Y = North, +Z = Up)
+    // Orbit camera state (ENU: +X = East, +Y = North, +Z = Up)
     @Published var cameraYawDeg: Float = FlyoverPreset.curated[0].initialYawDeg
     @Published var cameraPitchDeg: Float = FlyoverPreset.curated[0].initialPitchDeg
     @Published var cameraDistance: Float = FlyoverPreset.curated[0].initialDistance
     @Published var cameraTargetEnu: SIMD3<Float> = SIMD3<Float>(0, 0, FlyoverPreset.curated[0].initialTargetHeight)
+
+    // Free 6-DoF camera (active in Street View OR Solved Photo Localization mode)
+    @Published var freeCameraPose: FreeCameraPose?
+
+    // Unified Look Around Street View integration
+    @Published var streetNodes: [StreetCaptureNode] = []
+    @Published var streetNodesRevision: UInt64 = 0
+    @Published var activeStreetPano: ActiveStreetPano?
+    @Published var streetOverlayAlpha: Float = 0.78
+    @Published var streetLoadingStatus: String?
+
+    // 6-DoF "Locate Photo…" workflow state
+    @Published var showLocatePanel: Bool = false
+    @Published var queryPhotoImage: CGImage?
+    @Published var queryPhotoName: String?
+    @Published var queryPhotoRevision: UInt64 = 0
+    @Published var queryPhotoOverlayAlpha: Float = 0.55
+    @Published var isLocalizing: Bool = false
+    @Published var localizeStatus: String?
+    @Published var localizationResult: LocalizationResult?
+    @Published var manualPairs: [ManualLandmarkPair] = []
+    @Published var isPicking3DLandmark: Bool = false
+    @Published var pendingManualPairIndex: Int?
 
     @Published var activeRegion: FfiFlyoverRegion?
     @Published var allRegions: [FfiFlyoverRegion] = []
@@ -175,6 +203,7 @@ final class FlyoverStore: ObservableObject {
 
     private var loadGeneration: UInt64 = 0
     private var loadTask: Task<Void, Never>?
+    private var streetTask: Task<Void, Never>?
 
     var totalVertices: Int {
         loadedTiles.reduce(0) { $0 + Int($1.vertexCount) }
@@ -202,7 +231,12 @@ final class FlyoverStore: ObservableObject {
             self.client = nil
             self.statusText = "Flyover client init failed: \(error.localizedDescription)"
         }
+        self.muninClient = try? FfiLiveMuninClient(archiveRoots: [])
         loadRegionsCatalog()
+    }
+
+    func attachRenderer(_ renderer: FlyoverMetalRenderer) {
+        self.renderer = renderer
     }
 
     func loadRegionsCatalog() {
@@ -217,6 +251,8 @@ final class FlyoverStore: ObservableObject {
     }
 
     func selectPreset(_ preset: FlyoverPreset) {
+        exitStreetView()
+        clearLocalizationOverlay()
         locationTitle = preset.title
         detailZoom = preset.defaultZoom
         gridRadius = preset.defaultRadius
@@ -228,6 +264,8 @@ final class FlyoverStore: ObservableObject {
     }
 
     func jumpTo(lat: Double, lon: Double, title: String? = nil) {
+        exitStreetView()
+        clearLocalizationOverlay()
         let label = title ?? String(format: "%.4f°, %.4f°", lat, lon)
         locationTitle = label
         cameraTargetEnu = SIMD3<Float>(0, 0, 50)
@@ -236,6 +274,7 @@ final class FlyoverStore: ObservableObject {
     }
 
     func reloadCurrentLocation() {
+        exitStreetView()
         loadLocation(lat: anchorLat, lon: anchorLon, title: locationTitle)
     }
 
@@ -259,6 +298,8 @@ final class FlyoverStore: ObservableObject {
         locationTitle = title
         loadedTiles = []
         discoveredKeys = []
+        streetNodes = []
+        streetNodesRevision &+= 1
         isLoading = true
         statusText = "Querying C3MM octree for \(title) (z=\(zoom))…"
         sceneRevision &+= 1
@@ -283,7 +324,6 @@ final class FlyoverStore: ObservableObject {
                 let hCount = keys.filter { $0.h > 0 }.count
                 self.statusText = "Streaming \(keys.count) tiles (\(hCount) h>0 skyscrapers)…"
 
-                // Stream center-outward in batches of 6 so the centerpiece appears almost immediately.
                 let firstBatchSize = min(4, keys.count)
                 let firstKeys = Array(keys[0..<firstBatchSize])
                 let (groundAlt, firstAligned) = await Task.detached(priority: .userInitiated) {
@@ -309,6 +349,9 @@ final class FlyoverStore: ObservableObject {
                 self.sceneRevision &+= 1
                 self.statusText = "Loaded \(self.loadedTiles.count)/\(keys.count) tiles…"
 
+                // Stream Look Around style=57 street orbs for this area in parallel!
+                self.loadStreetNodesForCurrentAnchor(gen: gen)
+
                 var offset = firstBatchSize
                 while offset < keys.count {
                     if Task.isCancelled || self.loadGeneration != gen { return }
@@ -331,7 +374,7 @@ final class FlyoverStore: ObservableObject {
 
                 self.isLoading = false
                 let totalH = self.skyscraperTileCount
-                self.statusText = "\(self.loadedTiles.count) tiles · \(self.totalTriangles.formatted()) tris · \(totalH) h>0 skyscraper tiles"
+                self.statusText = "\(self.loadedTiles.count) tiles · \(self.totalTriangles.formatted()) tris · \(totalH) h>0"
             } catch {
                 guard let self, !Task.isCancelled, self.loadGeneration == gen else { return }
                 self.isLoading = false
@@ -340,7 +383,321 @@ final class FlyoverStore: ObservableObject {
         }
     }
 
-    /// Blocking load used exclusively by headless `--render-preview`.
+    // -----------------------------------------------------------------------
+    // Unified Look Around Street Orbs + Swoop-to-Street Overlay
+    // -----------------------------------------------------------------------
+
+    private func loadStreetNodesForCurrentAnchor(gen: UInt64) {
+        guard let muninClient else { return }
+        let lat = anchorLat
+        let lon = anchorLon
+        let alt = anchorAltWgs84
+        let minUp = elevationSpanMeters.0
+
+        Task { [weak self] in
+            let nodes: [StreetCaptureNode] = await Task.detached(priority: .utility) {
+                let center = muninLatlonToTile(lat: lat, lon: lon, zoom: 17)
+                var coords: [FfiMuninTileCoord] = []
+                for dx in -1...1 {
+                    for dy in -1...1 {
+                        let tx = Int64(center.x) + Int64(dx)
+                        let ty = Int64(center.y) + Int64(dy)
+                        if tx >= 0 && ty >= 0 {
+                            coords.append(FfiMuninTileCoord(z: 17, x: UInt32(tx), y: UInt32(ty)))
+                        }
+                    }
+                }
+                let tiles = muninClient.loadTilesBatch(coords: coords)
+                // Spatially thin to ~18 m spacing (preferring newest capture year at each spot)
+                var allStops = tiles.flatMap(\.stops)
+                allStops.sort { $0.timestampMs > $1.timestampMs }
+
+                var occupied = Set<Int64>()
+                var out: [StreetCaptureNode] = []
+                for stop in allStops {
+                    let enu = flyoverLlaToEnu(
+                        anchorLat: lat, anchorLon: lon, anchorAltM: alt,
+                        lat: stop.lat, lon: stop.lon, altM: alt + Double(minUp) + 6.0
+                    )
+                    if abs(enu.east) > 450 || abs(enu.north) > 450 { continue }
+                    let gx = Int64(floor(enu.east / 18.0))
+                    let gy = Int64(floor(enu.north / 18.0))
+                    let cellKey = (gx << 32) ^ (gy & 0xFFFF_FFFF)
+                    if !occupied.insert(cellKey).inserted { continue }
+
+                    let color = Self.colorForCaptureIso(stop.capturedIso)
+                    out.append(StreetCaptureNode(
+                        id: stop.imdataId,
+                        stop: stop,
+                        positionEnu: SIMD3<Float>(enu.east, enu.north, enu.up),
+                        colorRgb: color
+                    ))
+                    if out.count >= 450 { break }
+                }
+                return out
+            }.value
+
+            guard let self, self.loadGeneration == gen else { return }
+            self.streetNodes = nodes
+            self.streetNodesRevision &+= 1
+        }
+    }
+
+    nonisolated private static func colorForCaptureIso(_ iso: String) -> SIMD3<Float> {
+        if iso.hasPrefix("2025") || iso.hasPrefix("2026") {
+            return SIMD3<Float>(0.22, 0.85, 1.00) // cyan
+        } else if iso.hasPrefix("2023") || iso.hasPrefix("2024") {
+            return SIMD3<Float>(0.24, 0.90, 0.56) // emerald
+        } else if iso.hasPrefix("2021") || iso.hasPrefix("2022") {
+            return SIMD3<Float>(0.62, 0.54, 1.00) // indigo
+        } else {
+            return SIMD3<Float>(1.00, 0.72, 0.24) // amber
+        }
+    }
+
+    func enterNearestStreetNode() {
+        guard !streetNodes.isEmpty else { return }
+        let target = cameraTargetEnu
+        if let nearest = streetNodes.min(by: {
+            hypot($0.positionEnu.x - target.x, $0.positionEnu.y - target.y)
+                < hypot($1.positionEnu.x - target.x, $1.positionEnu.y - target.y)
+        }) {
+            enterStreetNode(nearest)
+        }
+    }
+
+    func enterStreetNode(_ node: StreetCaptureNode) {
+        guard let muninClient else { return }
+        streetTask?.cancel()
+        clearLocalizationOverlay()
+        let stop = node.stop
+        let lat = anchorLat
+        let lon = anchorLon
+        let alt = anchorAltWgs84
+
+        // Immediately swoop camera to estimated street height facing the car's heading
+        let initialEye = node.positionEnu
+        let initialPose = FreeCameraPose.fromYawPitchRoll(
+            eye: initialEye,
+            yawDeg: Float(stop.headingDeg),
+            pitchDeg: 4.0,
+            fovYDeg: 62.0
+        )
+        freeCameraPose = initialPose
+        streetOverlayAlpha = 0.72
+        streetLoadingStatus = "Loading Look Around #\(stop.imdataId) (\(stop.capturedIso.prefix(10)))…"
+
+        streetTask = Task { [weak self] in
+            // 1) Fetch exact MCP4 la_data WGS84 altitude + LOD 4 fast preview faces in parallel
+            let (exactAlt, fastFaces) = await Task.detached(priority: .userInitiated) {
+                let meshInfo = try? muninClient.fetchPanoMeshInfo(
+                    imdataId: stop.imdataId, buildId: stop.buildId,
+                    tileZ: stop.tileZ, tileX: stop.tileX, tileY: stop.tileY
+                )
+                let fastLod = min(stop.maxLod, max(stop.minLod, 4))
+                let faces = (try? muninClient.fetchPanoFaces(
+                    imdataId: stop.imdataId, buildId: stop.buildId,
+                    tileZ: stop.tileZ, tileX: stop.tileX, tileY: stop.tileY,
+                    lod: fastLod
+                )) ?? []
+                return (meshInfo?.alt, faces)
+            }.value
+
+            guard let self, !Task.isCancelled else { return }
+            let resolvedAlt = exactAlt ?? (alt + Double(node.positionEnu.z))
+            let exactEnu = flyoverLlaToEnu(
+                anchorLat: lat, anchorLon: lon, anchorAltM: alt,
+                lat: stop.lat, lon: stop.lon, altM: resolvedAlt
+            )
+            let exactEye = SIMD3<Float>(exactEnu.east, exactEnu.north, exactEnu.up)
+            if var cur = self.freeCameraPose {
+                cur.eye = exactEye
+                self.freeCameraPose = cur
+            }
+            if let r = self.renderer {
+                var textures = [MTLTexture?](repeating: nil, count: 6)
+                for f in fastFaces where Int(f.face) < 6 {
+                    textures[Int(f.face)] = r.makeTexture(rgba: f.rgbaBytes, width: Int(f.width), height: Int(f.height))
+                }
+                self.activeStreetPano = ActiveStreetPano(
+                    stop: stop, eyeEnu: exactEye, altWgs84M: resolvedAlt, textures: textures
+                )
+            }
+            self.streetLoadingStatus = "Street View · \(stop.capturedIso.prefix(10)) · \(String(format: "%.1f m WGS84", resolvedAlt))"
+
+            // 2) Upgrade to HD LOD 2 in background
+            if stop.minLod < 4 {
+                let hdFaces = await Task.detached(priority: .utility) {
+                    (try? muninClient.fetchPanoFaces(
+                        imdataId: stop.imdataId, buildId: stop.buildId,
+                        tileZ: stop.tileZ, tileX: stop.tileX, tileY: stop.tileY,
+                        lod: stop.minLod
+                    )) ?? []
+                }.value
+                guard !Task.isCancelled, self.activeStreetPano?.stop.imdataId == stop.imdataId,
+                      let r = self.renderer, !hdFaces.isEmpty else { return }
+                var textures = [MTLTexture?](repeating: nil, count: 6)
+                for f in hdFaces where Int(f.face) < 6 {
+                    textures[Int(f.face)] = r.makeTexture(rgba: f.rgbaBytes, width: Int(f.width), height: Int(f.height))
+                }
+                self.activeStreetPano = ActiveStreetPano(
+                    stop: stop, eyeEnu: exactEye, altWgs84M: resolvedAlt, textures: textures
+                )
+                self.streetLoadingStatus = "Street View HD · \(stop.capturedIso.prefix(10)) · \(String(format: "%.1f m WGS84", resolvedAlt))"
+            }
+        }
+    }
+
+    func exitStreetView() {
+        streetTask?.cancel()
+        if let pano = activeStreetPano {
+            cameraTargetEnu = pano.eyeEnu + SIMD3<Float>(0, 0, 25)
+            cameraDistance = 260
+            cameraPitchDeg = 28
+        }
+        activeStreetPano = nil
+        streetLoadingStatus = nil
+        if localizationResult == nil {
+            freeCameraPose = nil
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 6-DoF "Locate Photo…" Workflow (Automatic Vision+PnP & Manual 4-Point)
+    // -----------------------------------------------------------------------
+
+    func pickQueryPhotoFromDisk() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose a Photo to Locate in 3D"
+        panel.allowedContentTypes = [.image, .jpeg, .png, .heic]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        loadQueryPhoto(from: url)
+    }
+
+    func loadQueryPhoto(from url: URL) {
+        guard let nsImg = NSImage(contentsOf: url),
+              let cg = nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            localizeStatus = "Failed to open image \(url.lastPathComponent)"
+            return
+        }
+        exitStreetView()
+        queryPhotoImage = cg
+        queryPhotoName = url.lastPathComponent
+        queryPhotoRevision &+= 1
+        queryPhotoOverlayAlpha = 0.0
+        localizationResult = nil
+        manualPairs = []
+        isPicking3DLandmark = false
+        pendingManualPairIndex = nil
+        localizeStatus = "Loaded \(url.lastPathComponent) (\(cg.width)×\(cg.height)). Click Auto-Locate or pin 4+ landmarks."
+        showLocatePanel = true
+    }
+
+    func runAutomaticLocalization() {
+        guard let cg = queryPhotoImage, let renderer else {
+            localizeStatus = "Load a photo and 3D city first."
+            return
+        }
+        exitStreetView()
+        isLocalizing = true
+        localizeStatus = "Running Stage 1 Vision search + Stage 2 World-XYZ PnP…"
+        let rev = sceneRevision
+        let lat = anchorLat
+        let lon = anchorLon
+        let alt = anchorAltWgs84
+        let span = elevationSpanMeters
+        let loc = localizer
+
+        Task { [weak self] in
+            let res = await Task.detached(priority: .userInitiated) {
+                loc.localizeAutomatically(
+                    queryImage: cg,
+                    renderer: renderer,
+                    sceneRevision: rev,
+                    anchorLat: lat,
+                    anchorLon: lon,
+                    anchorAltWgs84: alt,
+                    minUp: span.0,
+                    maxUp: span.1,
+                    fovHintDeg: nil
+                )
+            }.value
+
+            guard let self else { return }
+            self.isLocalizing = false
+            switch res {
+            case .success(let out):
+                self.localizationResult = out
+                self.freeCameraPose = out.pose
+                self.queryPhotoOverlayAlpha = 0.48
+                self.localizeStatus = out.methodDescription
+            case .failure(let err):
+                self.localizeStatus = err.localizedDescription
+            }
+        }
+    }
+
+    func addPhotoLandmark(normX: Double, normY: Double) {
+        manualPairs.append(ManualLandmarkPair(photoNormX: normX, photoNormY: normY, worldEnu: nil))
+        pendingManualPairIndex = manualPairs.count - 1
+        isPicking3DLandmark = true
+        localizeStatus = "Now click the matching point #\(manualPairs.count) on the 3D city!"
+    }
+
+    func recordPicked3DLandmark(_ worldEnu: SIMD3<Float>) {
+        guard let idx = pendingManualPairIndex, idx < manualPairs.count else {
+            isPicking3DLandmark = false
+            return
+        }
+        manualPairs[idx].worldEnu = worldEnu
+        isPicking3DLandmark = false
+        pendingManualPairIndex = nil
+        let completed = manualPairs.filter { $0.worldEnu != nil }.count
+        if completed >= 4 {
+            localizeStatus = "\(completed) pairs pinned — click Solve 6-DoF Pose!"
+        } else {
+            localizeStatus = "Pinned #\(idx + 1) (\(String(format: "%.0f, %.0f, %.0f m", worldEnu.x, worldEnu.y, worldEnu.z))). Pin \(4 - completed) more."
+        }
+    }
+
+    func solveManualLocalization() {
+        guard let cg = queryPhotoImage else { return }
+        let span = elevationSpanMeters
+        let res = localizer.solveFromManualPairs(
+            pairs: manualPairs,
+            queryImage: cg,
+            anchorLat: anchorLat,
+            anchorLon: anchorLon,
+            anchorAltWgs84: anchorAltWgs84,
+            minUp: span.0
+        )
+        switch res {
+        case .success(let out):
+            localizationResult = out
+            freeCameraPose = out.pose
+            queryPhotoOverlayAlpha = 0.50
+            localizeStatus = out.methodDescription
+        case .failure(let err):
+            localizeStatus = err.localizedDescription
+        }
+    }
+
+    func clearLocalizationOverlay() {
+        localizationResult = nil
+        queryPhotoOverlayAlpha = 0.0
+        isPicking3DLandmark = false
+        pendingManualPairIndex = nil
+        if activeStreetPano == nil {
+            freeCameraPose = nil
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Headless helpers & Scene Export
+    // -----------------------------------------------------------------------
+
     func loadBlockingForPreview(preset: FlyoverPreset) {
         guard let client else { return }
         locationTitle = preset.title
@@ -375,6 +732,46 @@ final class FlyoverStore: ObservableObject {
             anchorAltM: groundAlt
         )
         sceneRevision &+= 1
+    }
+
+    /// Blocking Look Around stop + face fetch used by `--export-sim2real` headless verification.
+    func loadBlockingStreetPano(nearLat lat: Double, lon: Double, renderer: FlyoverMetalRenderer) -> ActiveStreetPano? {
+        guard let muninClient,
+              let tile = try? muninClient.loadTileAt(lat: lat, lon: lon),
+              !tile.stops.isEmpty else {
+            return nil
+        }
+        // Pick the closest stop from the newest pass
+        let sorted = tile.stops.sorted { a, b in
+            let da = muninHaversineMeters(lat1: lat, lon1: lon, lat2: a.lat, lon2: a.lon)
+            let db = muninHaversineMeters(lat1: lat, lon1: lon, lat2: b.lat, lon2: b.lon)
+            return da < db
+        }
+        guard let stop = sorted.first else { return nil }
+        let meshInfo = try? muninClient.fetchPanoMeshInfo(
+            imdataId: stop.imdataId, buildId: stop.buildId,
+            tileZ: stop.tileZ, tileX: stop.tileX, tileY: stop.tileY
+        )
+        let resolvedAlt = meshInfo?.alt ?? (anchorAltWgs84 + 2.5)
+        let enu = flyoverLlaToEnu(
+            anchorLat: anchorLat, anchorLon: anchorLon, anchorAltM: anchorAltWgs84,
+            lat: stop.lat, lon: stop.lon, altM: resolvedAlt
+        )
+        let lod = min(stop.maxLod, max(stop.minLod, 3))
+        let faces = (try? muninClient.fetchPanoFaces(
+            imdataId: stop.imdataId, buildId: stop.buildId,
+            tileZ: stop.tileZ, tileX: stop.tileX, tileY: stop.tileY, lod: lod
+        )) ?? []
+        var textures = [MTLTexture?](repeating: nil, count: 6)
+        for f in faces where Int(f.face) < 6 {
+            textures[Int(f.face)] = renderer.makeTexture(rgba: f.rgbaBytes, width: Int(f.width), height: Int(f.height))
+        }
+        return ActiveStreetPano(
+            stop: stop,
+            eyeEnu: SIMD3<Float>(enu.east, enu.north, enu.up),
+            altWgs84M: resolvedAlt,
+            textures: textures
+        )
     }
 
     func exportCurrentScene() {
