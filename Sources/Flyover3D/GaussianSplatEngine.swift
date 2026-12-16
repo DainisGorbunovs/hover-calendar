@@ -18,11 +18,17 @@ struct GSTrainingView {
     let isStreetView: Bool
 }
 
-/// Initial 3D point used to seed a Gaussian Splat scene in local ENU meters.
+/// Initial 3D point (isotropic or oriented flat surface surfel) used to seed a Gaussian Splat scene in local ENU meters.
 struct GSSeedPoint {
     var position: SIMD3<Float>
     var colorRgb: SIMD3<Float> // [0, 1] sRGB
     var initialScale: Float
+    /// Optional explicit anisotropic scale `(sx, sy, sz)` in meters (local `+Z` aligned to `normal`).
+    var anisotropicScale: SIMD3<Float>? = nil
+    /// Optional unit surface normal in ENU; aligns Gaussian local `+Z` flat against the surface.
+    var normal: SIMD3<Float>? = nil
+    /// Optional per-seed initial opacity override in `(0.01, 0.95)`.
+    var initialOpacity: Float? = nil
 }
 
 /// Anchor + sky-dome metadata saved alongside a standard binary 3DGS `.ply` file.
@@ -489,10 +495,38 @@ final class GaussianSplatEngine {
         for i in 0..<n {
             let s = seeds[i]
             pMean[i] = SIMD4<Float>(s.position.x, s.position.y, s.position.z, 0)
-            let ls = log(max(0.02, min(4.0, s.initialScale)))
-            pScale[i] = SIMD4<Float>(ls, ls, ls, 0)
-            pQuat[i] = SIMD4<Float>(1, 0, 0, 0) // identity (w=1, x=0, y=0, z=0)
-            pOp[i] = initLogit
+            if let as3 = s.anisotropicScale {
+                let lx = log(max(0.004, min(4.0, as3.x)))
+                let ly = log(max(0.004, min(4.0, as3.y)))
+                let lz = log(max(0.003, min(4.0, as3.z)))
+                pScale[i] = SIMD4<Float>(lx, ly, lz, 0)
+            } else {
+                let ls = log(max(0.015, min(4.0, s.initialScale)))
+                pScale[i] = SIMD4<Float>(ls, ls, ls, 0)
+            }
+            if let nRaw = s.normal, length_squared(nRaw) > 1e-6 {
+                let nVec = normalize(nRaw)
+                // Unit quaternion (w, x, y, z) rotating local +Z (0, 0, 1) -> nVec
+                let zAxis = SIMD3<Float>(0, 0, 1)
+                let d = dot(zAxis, nVec)
+                if d > 0.9999 {
+                    pQuat[i] = SIMD4<Float>(1, 0, 0, 0)
+                } else if d < -0.9999 {
+                    pQuat[i] = SIMD4<Float>(0, 1, 0, 0)
+                } else {
+                    let cr = cross(zAxis, nVec)
+                    let q = normalize(SIMD4<Float>(1.0 + d, cr.x, cr.y, cr.z))
+                    pQuat[i] = q
+                }
+            } else {
+                pQuat[i] = SIMD4<Float>(1, 0, 0, 0) // identity (w=1, x=0, y=0, z=0)
+            }
+            if let opOvr = s.initialOpacity {
+                let cOp = max(0.01, min(0.95, opOvr))
+                pOp[i] = log(cOp / (1.0 - cOp))
+            } else {
+                pOp[i] = initLogit
+            }
             let rgb = s.colorRgb
             pSh0[i] = SIMD4<Float>((rgb.x - 0.5) * invC0, (rgb.y - 0.5) * invC0, (rgb.z - 0.5) * invC0, 0)
         }
@@ -866,7 +900,9 @@ final class GaussianSplatEngine {
         iter: Int,
         totalIters: Int,
         sceneExtent: Float,
-        applyAdam: Bool = true
+        applyAdam: Bool = true,
+        lrMeanScale: Float = 1.0,
+        maxScaleOverride: Float? = nil
     ) -> GSTrainStepMetrics {
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -990,9 +1026,10 @@ final class GaussianSplatEngine {
         if applyAdam {
             adamStepCounter &+= 1
             let frac = min(1.0, max(0.0, Float(iter) / Float(max(totalIters, 1))))
-            let lrMeanInit: Float = 0.00007 * max(sceneExtent, 20.0)
-            let lrMeanFinal: Float = 0.0000015 * max(sceneExtent, 20.0)
+            let lrMeanInit: Float = 0.00007 * lrMeanScale * max(sceneExtent, 20.0)
+            let lrMeanFinal: Float = 0.0000015 * lrMeanScale * max(sceneExtent, 20.0)
             let lrMean = exp(log(lrMeanInit) * (1.0 - frac) + log(lrMeanFinal) * frac)
+            let maxS = maxScaleOverride ?? min(0.85, max(0.45, sceneExtent * 0.008))
 
             var adam = GSAdamParams(
                 numGaussians: UInt32(n),
@@ -1006,7 +1043,7 @@ final class GaussianSplatEngine {
                 beta1: 0.9,
                 beta2: 0.999,
                 eps: 1e-8,
-                maxLogScale: log(min(0.85, max(0.45, sceneExtent * 0.008)))
+                maxLogScale: log(maxS)
             )
             let encAdam = cmd.makeComputeCommandEncoder()!
             encAdam.setComputePipelineState(pAdamStep)

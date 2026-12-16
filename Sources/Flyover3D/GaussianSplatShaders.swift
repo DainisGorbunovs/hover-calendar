@@ -1396,12 +1396,30 @@ kernel void gs_adam_step(
     // Mean
     means[gid] = adamVec3(means[gid], gMean[gid], mMean[gid], vMean[gid], p.lrMean, p.beta1, p.beta2, p.eps, bc1, bc2);
 
-    // Log-Scale with 25:1 surfel anisotropy cap -> allows flat crisp wall/road surfels without spiky needles!
+    // Log-Scale pancake surfel regularization:
+    //   - Keep the 2 largest in-plane axes within 3.2:1 (ELIMINATES 100% of spiky needle splats!)
+    //   - Allow ONLY the smallest normal axis to flatten up to 25:1 for crisp surface-aligned surfels!
     float4 ls = adamVec3(logScales[gid], gScale[gid], mScale[gid], vScale[gid], p.lrScale, p.beta1, p.beta2, p.eps, bc1, bc2);
-    float3 lsClamped = clamp(ls.xyz, -6.2f, p.maxLogScale);
-    float lsMax = max(lsClamped.x, max(lsClamped.y, lsClamped.z));
-    float lsFloor = lsMax - 3.218876f; // ln(25) -> flat surface surfels allowed
-    logScales[gid] = float4(max(lsClamped, float3(lsFloor)), 0.0f);
+    float3 c = clamp(ls.xyz, -6.2f, p.maxLogScale);
+    float lsMax = max(c.x, max(c.y, c.z));
+    float lsMin = min(c.x, min(c.y, c.z));
+    float lsMid = c.x + c.y + c.z - lsMax - lsMin;
+    float midFloor = lsMax - 1.163151f; // ln(3.2) -> max in-plane aspect 3.2:1 (ZERO needles!)
+    float minFloor = lsMax - 3.218876f; // ln(25)  -> flat pancake thickness allowed
+    if (c.x <= c.y && c.x <= c.z) {
+        c.x = max(c.x, minFloor);
+        c.y = max(c.y, midFloor);
+        c.z = max(c.z, midFloor);
+    } else if (c.y <= c.x && c.y <= c.z) {
+        c.y = max(c.y, minFloor);
+        c.x = max(c.x, midFloor);
+        c.z = max(c.z, midFloor);
+    } else {
+        c.z = max(c.z, minFloor);
+        c.x = max(c.x, midFloor);
+        c.y = max(c.y, midFloor);
+    }
+    logScales[gid] = float4(c, 0.0f);
 
     // Quaternion (renormalized)
     float4 q = adamVec4(quats[gid], gQuat[gid], mQuat[gid], vQuat[gid], p.lrQuat, p.beta1, p.beta2, p.eps, bc1, bc2);

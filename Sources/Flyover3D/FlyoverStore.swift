@@ -36,6 +36,14 @@ struct FlyoverPreset: Identifiable, Hashable {
             initialYawDeg: -45, initialPitchDeg: 28, initialDistance: 340, initialTargetHeight: 35
         ),
         FlyoverPreset(
+            id: "sutton",
+            title: "Sutton",
+            subtitle: "London · Clean 2026 Street Panos",
+            lat: 51.360616, lon: -0.190938,
+            defaultZoom: 17, defaultRadius: 1,
+            initialYawDeg: 25, initialPitchDeg: 32, initialDistance: 260, initialTargetHeight: 28
+        ),
+        FlyoverPreset(
             id: "shard",
             title: "The Shard",
             subtitle: "London Bridge · 309 m",
@@ -801,14 +809,117 @@ final class FlyoverStore: ObservableObject {
                 splatGaussianCount = engine.gaussianCount
                 splatPsnrDb = meta.finalPsnrDb
                 splatLoadedFromCache = true
-                // Keep 3DGS opt-in on launch so bird's-eye Flyover & instant 4K Street Mesh stay pristine!
                 showGaussianSplat = false
+                if meta.blockCenterEnu.count == 3 {
+                    let c = SIMD3<Float>(meta.blockCenterEnu[0], meta.blockCenterEnu[1], meta.blockCenterEnu[2])
+                    splatSampleStreetPose = FreeCameraPose.fromYawPitchRoll(eye: c, yawDeg: 0, pitchDeg: 4, fovYDeg: 62)
+                }
                 splatStatus = String(
-                    format: "Cached street 3DGS ready (%.1f dB · %@ Gaussians — press G to view)",
+                    format: "Cached street splat ready (%.1f dB · %@ surfels — click Enter Splat)",
                     meta.finalPsnrDb, engine.gaussianCount.formatted()
                 )
             } else {
                 engine.clear()
+            }
+        }
+    }
+
+    func bakePureStreetSplat(stopCount: Int = 2) {
+        guard let renderer, let engine = renderer.splatEngine, let munin = muninClient else {
+            splatStatus = "Look Around / Metal engine unavailable."
+            return
+        }
+        cancelSplatBake()
+        splatCancelFlag.withLock { $0 = false }
+        showSplatPanel = true
+        isBakingSplat = true
+        showGaussianSplat = false
+        splatStandaloneMode = true
+        splatBlendAlpha = 1.0
+        splatLoadedFromCache = false
+        splatBakeProgress = 0.02
+        splatStatus = "Preparing pure \(stopCount)-panorama street Gaussian Splat…"
+
+        let lat = anchorLat
+        let lon = anchorLon
+        let alt = anchorAltWgs84
+        let title = locationTitle
+        let livePose = renderer.currentEffectiveCameraPose()
+        let rawFocus = (freeFlyMode || cameraDistance < 140.0) ? livePose.eye : cameraTargetEnu
+        var centerEnu = SIMD3<Float>(rawFocus.x, rawFocus.y, 0)
+        let stopPool = allStreetStops.isEmpty ? streetNodes : allStreetStops
+        if let nearest = stopPool.min(by: {
+            hypot($0.positionEnu.x - rawFocus.x, $0.positionEnu.y - rawFocus.y)
+                < hypot($1.positionEnu.x - rawFocus.x, $1.positionEnu.y - rawFocus.y)
+        }) {
+            let d = hypot(nearest.positionEnu.x - rawFocus.x, nearest.positionEnu.y - rawFocus.y)
+            if d > 30.0 {
+                centerEnu = SIMD3<Float>(nearest.positionEnu.x, nearest.positionEnu.y, 0)
+            }
+        }
+        let saveURL = cachedSplatURL()
+        let cancelFlag = splatCancelFlag
+        let totalIters = stopCount <= 2 ? 2400 : 3000
+        let maxGaussians = stopCount <= 2 ? 260_000 : 340_000
+
+        splatBakeTask = Task { [weak self] in
+            let res = await Task.detached(priority: .userInitiated) {
+                GaussianSplatBaker.bakePureStreetPanoramas(
+                    engine: engine,
+                    renderer: renderer,
+                    muninClient: munin,
+                    anchorLat: lat,
+                    anchorLon: lon,
+                    anchorAltWgs84: alt,
+                    locationTitle: title,
+                    blockCenterEnu: centerEnu,
+                    stopCount: stopCount,
+                    trainWidth: 768,
+                    trainHeight: 512,
+                    totalIters: totalIters,
+                    maxGaussians: maxGaussians,
+                    shouldCancel: { cancelFlag.withLock { $0 } },
+                    onProgress: { prog in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.isBakingSplat else { return }
+                            self.splatBakeProgress = prog.fraction
+                            self.splatStatus = prog.stage
+                            if prog.gaussianCount > 0 {
+                                self.splatGaussianCount = prog.gaussianCount
+                            }
+                            if prog.psnrDb > 0 {
+                                self.splatPsnrDb = prog.psnrDb
+                            }
+                        }
+                    }
+                )
+            }.value
+
+            guard let self else { return }
+            self.isBakingSplat = false
+            guard let res else {
+                self.splatStatus = "Street splat bake cancelled or no nearby panoramas found."
+                self.splatStandaloneMode = false
+                return
+            }
+
+            self.splatGaussianCount = res.gaussianCount
+            self.splatPsnrDb = res.finalPsnrDb
+            self.splatSurveyDate = res.surveyDate
+            self.splatSampleStreetPose = res.sampleStreetPose
+            self.splatSampleBirdsEyePose = res.sampleBirdsEyePose
+            self.showGaussianSplat = true
+            self.splatStandaloneMode = true
+            self.splatStatus = String(
+                format: "Pure Street 3DGS ready · %.1f dB · %@ surfels (%d panos, %.0fs)",
+                res.finalPsnrDb, res.gaussianCount.formatted(), res.streetStopCount, res.elapsedSec
+            )
+            if let sp = res.sampleStreetPose {
+                self.enterFreeFlyMode(pose: sp)
+            }
+
+            Task.detached(priority: .utility) {
+                try? engine.savePLY(to: saveURL, trainingIters: totalIters, finalPsnrDb: res.finalPsnrDb)
             }
         }
     }

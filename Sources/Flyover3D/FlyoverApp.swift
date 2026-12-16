@@ -23,6 +23,11 @@ struct Flyover3DApp {
             runGaussianSplatVerification(outDir: outDir)
             return
         }
+        if let idx = args.firstIndex(of: "--test-street-splat") {
+            let outDir = (idx + 1 < args.count) ? args[idx + 1] : "/tmp/flyover-street-splat-test"
+            runPureStreetSplatVerification(outDir: outDir)
+            return
+        }
 
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
@@ -518,6 +523,147 @@ struct Flyover3DApp {
             } catch {
                 fputs("3DGS PLY/render error: \(error)\n", stderr)
                 exit(1)
+            }
+        }
+    }
+
+    /// Scientific held-out verification of Pure 2-Panorama Street Gaussian Splatting (ZERO C3M!):
+    /// Picks 3 consecutive same-day Look Around panoramas `[A, B, C]`, trains 3DGS strictly on
+    /// `[A, C]` (just 2 panos!), then renders and evaluates exact PSNR on the UNSEEN middle
+    /// panorama `B` plus off-axis novel camera poses!
+    static func runPureStreetSplatVerification(outDir: String) {
+        let outURL = URL(fileURLWithPath: outDir)
+        try? FileManager.default.createDirectory(at: outURL, withIntermediateDirectories: true)
+
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let renderer = FlyoverMetalRenderer(device: device),
+              let engine = renderer.splatEngine,
+              let munin = try? FfiLiveMuninClient(archiveRoots: []) else {
+            fputs("error: failed to initialize Metal/Munin\n", stderr)
+            exit(1)
+        }
+
+        let scenes: [(id: String, lat: Double, lon: Double)] = [
+            ("sutton", 51.360616, -0.190938),
+            ("vauxhall", 51.48395, -0.12772),
+        ]
+
+        for sc in scenes {
+            guard let tile = try? munin.loadTileAt(lat: sc.lat, lon: sc.lon) else { continue }
+            // Group strictly by 10-minute survey pass (NEVER mix 09:54 AM with 14:54 PM on the same day!)
+            var byPass: [UInt64: [FfiMuninStop]] = [:]
+            for s in tile.stops {
+                byPass[s.timestampMs / 600_000, default: []].append(s)
+            }
+            guard let bestPass = byPass.keys.sorted(by: >).first(where: { (byPass[$0]?.count ?? 0) >= 6 })
+                ?? byPass.max(by: { $0.value.count < $1.value.count })?.key,
+                  let dayStops = byPass[bestPass] else { continue }
+            let bestDay = String((dayStops.first?.capturedIso ?? "").prefix(16))
+
+            // Sort along street from nearest stop to anchor and pick a tight 3-stop chain [A, B, C] (~5-6 m apart)
+            guard let seed = dayStops.min(by: {
+                muninHaversineMeters(lat1: sc.lat, lon1: sc.lon, lat2: $0.lat, lon2: $0.lon)
+                    < muninHaversineMeters(lat1: sc.lat, lon1: sc.lon, lat2: $1.lat, lon2: $1.lon)
+            }) else { continue }
+
+            let ordered = dayStops.sorted {
+                muninHaversineMeters(lat1: seed.lat, lon1: seed.lon, lat2: $0.lat, lon2: $0.lon)
+                    < muninHaversineMeters(lat1: seed.lat, lon1: seed.lon, lat2: $1.lat, lon2: $1.lon)
+            }
+            var chain: [FfiMuninStop] = [seed]
+            for s in ordered {
+                let dLast = muninHaversineMeters(lat1: chain.last!.lat, lon1: chain.last!.lon, lat2: s.lat, lon2: s.lon)
+                if dLast >= 4.5 && dLast <= 8.0 && chain.allSatisfy({
+                    muninHaversineMeters(lat1: $0.lat, lon1: $0.lon, lat2: s.lat, lon2: s.lon) >= 4.2
+                }) {
+                    chain.append(s)
+                    if chain.count >= 3 { break }
+                }
+            }
+            guard chain.count == 3 else {
+                print("[\(sc.id)] Skipping: couldn't form 3-stop chain")
+                continue
+            }
+
+            let stopA = chain[0], stopB = chain[1], stopC = chain[2]
+            let distAB = muninHaversineMeters(lat1: stopA.lat, lon1: stopA.lon, lat2: stopB.lat, lon2: stopB.lon)
+            let distAC = muninHaversineMeters(lat1: stopA.lat, lon1: stopA.lon, lat2: stopC.lat, lon2: stopC.lon)
+            print(String(format: "\n[2-Pano Street Splat %@] date=%@ | A->B=%.1fm A->C=%.1fm (training ONLY on A & C, holding out B!)", sc.id, bestDay, distAB, distAC))
+            fflush(stdout)
+
+            // Get exact anchor altitude from stopB's MCP4 pose
+            let anchorAlt: Double
+            let meshB = try? munin.fetchPanoProjectiveMesh(
+                imdataId: stopB.imdataId, buildId: stopB.buildId,
+                tileZ: stopB.tileZ, tileX: stopB.tileX, tileY: stopB.tileY,
+                lod: min(stopB.maxLod, max(stopB.minLod, 2)),
+                anchorLat: stopB.lat, anchorLon: stopB.lon, anchorAltM: 50.0,
+                maxDistM: 86.0
+            )
+            anchorAlt = meshB?.altWgs84M ?? 50.0
+
+            let sceneDir = outURL.appendingPathComponent(sc.id, isDirectory: true)
+            try? FileManager.default.createDirectory(at: sceneDir, withIntermediateDirectories: true)
+
+            guard let res = GaussianSplatBaker.bakePureStreetPanoramas(
+                engine: engine,
+                renderer: renderer,
+                muninClient: munin,
+                anchorLat: stopB.lat,
+                anchorLon: stopB.lon,
+                anchorAltWgs84: anchorAlt,
+                locationTitle: sc.id,
+                blockCenterEnu: .zero,
+                explicitStops: [stopA, stopC],
+                stopCount: 2,
+                trainWidth: 768,
+                trainHeight: 512,
+                totalIters: 2400,
+                maxGaussians: 260_000,
+                debugDir: sceneDir
+            ) else {
+                print("[\(sc.id)] Bake failed!")
+                continue
+            }
+
+            print(String(
+                format: "[2-Pano Street Splat %@] Trained in %.1fs -> %d surfels, Train PSNR=%.2f dB",
+                sc.id, res.elapsedSec, res.gaussianCount, res.finalPsnrDb
+            ))
+            fflush(stdout)
+
+            // Render held-out unseen middle stop B ground truth vs 3DGS prediction!
+            let heading = Float(stopB.headingDeg)
+            let poseB = FreeCameraPose.fromYawPitchRoll(eye: SIMD3<Float>(0, 0, 0), yawDeg: heading, pitchDeg: 6.0, fovYDeg: 64.0)
+            let poseBSide = FreeCameraPose.fromYawPitchRoll(eye: SIMD3<Float>(0, 0, 0), yawDeg: heading + 90.0, pitchDeg: 6.0, fovYDeg: 64.0)
+            let poseNovelSide = FreeCameraPose.fromYawPitchRoll(
+                eye: poseB.right * 2.2 + SIMD3<Float>(0, 0, 1.2),
+                yawDeg: heading - 12.0, pitchDeg: 2.0, fovYDeg: 64.0
+            )
+            let poseNovelUp = FreeCameraPose.fromYawPitchRoll(
+                eye: SIMD3<Float>(0, 0, 4.5),
+                yawDeg: heading + 15.0, pitchDeg: -14.0, fovYDeg: 64.0
+            )
+
+            try? engine.renderPNG(pose: poseB, width: 1024, height: 688, to: sceneDir.appendingPathComponent("heldout-B-fwd-pred.png"))
+            try? engine.renderPNG(pose: poseBSide, width: 1024, height: 688, to: sceneDir.appendingPathComponent("heldout-B-side-pred.png"))
+            try? engine.renderPNG(pose: poseNovelSide, width: 1024, height: 688, to: sceneDir.appendingPathComponent("novel-sidestep-2m.png"))
+            try? engine.renderPNG(pose: poseNovelUp, width: 1024, height: 688, to: sceneDir.appendingPathComponent("novel-elevated-4m.png"))
+
+            if let mb = meshB {
+                var textures = [MTLTexture?](repeating: nil, count: 6)
+                for f in mb.faces where Int(f.face) < 6 {
+                    textures[Int(f.face)] = renderer.makeTexture(rgba: f.rgbaBytes, width: Int(f.width), height: Int(f.height))
+                }
+                let panoB = ActiveStreetPano(stop: stopB, eyeEnu: .zero, altWgs84M: mb.altWgs84M, textures: textures)
+                if let gtFwd = renderer.renderStreetPanoPinhole(pano: panoB, pose: poseB, width: 1024, height: 688),
+                   let cg = cgImageFromRgba(gtFwd, width: 1024, height: 688) {
+                    try? writeCGImagePNG(cg, to: sceneDir.appendingPathComponent("heldout-B-fwd-gt.png"))
+                }
+                if let gtSide = renderer.renderStreetPanoPinhole(pano: panoB, pose: poseBSide, width: 1024, height: 688),
+                   let cg = cgImageFromRgba(gtSide, width: 1024, height: 688) {
+                    try? writeCGImagePNG(cg, to: sceneDir.appendingPathComponent("heldout-B-side-gt.png"))
+                }
             }
         }
     }
