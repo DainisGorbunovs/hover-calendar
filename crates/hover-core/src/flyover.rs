@@ -2544,6 +2544,193 @@ impl LiveFlyoverClient {
         Ok((Some(best), fallback))
     }
 
+    /// Discover a crack-free, zero-overlap **Multi-LOD 4D Octree** tile partition centered at
+    /// `(lat_deg, lon_deg)`:
+    /// - Inner core (`<= core_radius_m`, default ~70 m): highest available zoom (typically **`z20`**,
+    ///   64× denser geometry & aerial textures than `z17`!)
+    /// - Mid ring (`<= 2.2 * core_radius_m`): `z19`
+    /// - Outer-mid ring (`<= 4.0 * core_radius_m`): `z18`
+    /// - Skyline ring (`outer_z = min(max_z, 17)`, `outer_radius_tiles`): `z17`
+    ///
+    /// Because a tile `(z, x, y)` is subdivided ONLY when all 4 of its `(z+1)` children exist in
+    /// the `C3MM` octree, the emitted tiles form an exact mathematical partition (zero overlap,
+    /// zero Z-fighting, zero missing water/cliff holes).
+    pub async fn discover_multilod_tiles_around(
+        &self,
+        lat_deg: f64,
+        lon_deg: f64,
+        max_z: u32,
+        outer_radius_tiles: u32,
+        core_radius_m: f64,
+    ) -> Result<(Option<FlyoverRegion>, Vec<FlyoverTileKey>), String> {
+        let max_z = max_z.clamp(15, 20);
+        let regions = self.fetch_regions().await?;
+        let candidates = find_regions_for_point(&regions, lat_deg, lon_deg);
+        if candidates.is_empty() {
+            return Ok((None, Vec::new()));
+        }
+
+        let outer_z = 17u32.min(max_z);
+        let (ocx, ocy) = lat_lon_to_slippy_tile(lat_deg, lon_deg, outer_z);
+        let max_coord = (1u32 << outer_z) - 1;
+        let ox_min = ocx.saturating_sub(outer_radius_tiles);
+        let ox_max = (ocx + outer_radius_tiles).min(max_coord);
+        let oy_min = ocy.saturating_sub(outer_radius_tiles);
+        let oy_max = (ocy + outer_radius_tiles).min(max_coord);
+
+        let shift13 = outer_z.saturating_sub(13);
+        let z13_x_min = ox_min >> shift13;
+        let z13_x_max = ox_max >> shift13;
+        let z13_y_min = oy_min >> shift13;
+        let z13_y_max = oy_max >> shift13;
+
+        let cos_lat = lat_deg.to_radians().cos().abs().max(0.1);
+        let core_r = core_radius_m.clamp(30.0, 140.0);
+
+        for region in &candidates {
+            let mut cols: HashMap<(u32, u32, u32), Vec<u32>> = HashMap::new();
+            let mut avail_max_z = 0u32;
+
+            for zx in z13_x_min..=z13_x_max {
+                for zy in z13_y_min..=z13_y_max {
+                    if let Ok(Some(oct)) = self
+                        .fetch_c3mm(region.region_id, region.version, 13, zx, zy)
+                        .await
+                    {
+                        for e in &oct.entries {
+                            if e.z >= outer_z && e.z <= max_z {
+                                avail_max_z = avail_max_z.max(e.z);
+                                let entry = cols.entry((e.z, e.x, e.y)).or_default();
+                                if !entry.contains(&e.h) {
+                                    entry.push(e.h);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if cols.is_empty() {
+                continue;
+            }
+            for hs in cols.values_mut() {
+                hs.sort_unstable();
+            }
+
+            let tile_edge_dist_m = |z: u32, x: u32, y: u32| -> f64 {
+                let n = (1u64 << z) as f64;
+                let tile_lon = ((x as f64 + 0.5) / n) * 360.0 - 180.0;
+                let merc_y = std::f64::consts::PI * (1.0 - 2.0 * (y as f64 + 0.5) / n);
+                let tile_lat = merc_y.sinh().atan().to_degrees();
+                let dy = (tile_lat - lat_deg) * 111_320.0;
+                let dx = (tile_lon - lon_deg) * 111_320.0 * cos_lat;
+                let center_d = dx.hypot(dy);
+                let tile_width_m = (40_075_016.686 * cos_lat) / n;
+                (center_d - 0.65 * tile_width_m).max(0.0)
+            };
+
+            let mut found: Vec<FlyoverTileKey> = Vec::new();
+            let mut seen: HashSet<FlyoverTileKey> = HashSet::new();
+
+            #[allow(clippy::too_many_arguments)]
+            fn emit_quad(
+                z: u32,
+                x: u32,
+                y: u32,
+                region_id: u32,
+                version: u32,
+                outer_z: u32,
+                avail_max_z: u32,
+                core_r: f64,
+                cols: &HashMap<(u32, u32, u32), Vec<u32>>,
+                dist_fn: &dyn Fn(u32, u32, u32) -> f64,
+                seen: &mut HashSet<FlyoverTileKey>,
+                found: &mut Vec<FlyoverTileKey>,
+            ) {
+                let d_m = dist_fn(z, x, y);
+                // Distance-graded octree target zoom (z20 core -> z19 -> z18 -> z17 horizon)
+                let desired_z = if d_m <= core_r {
+                    avail_max_z
+                } else if d_m <= core_r * 2.15 {
+                    avail_max_z.saturating_sub(1).max(outer_z)
+                } else if d_m <= core_r * 3.8 {
+                    avail_max_z.saturating_sub(2).max(outer_z)
+                } else {
+                    outer_z
+                };
+
+                if z < desired_z {
+                    let children = [
+                        (z + 1, x * 2, y * 2),
+                        (z + 1, x * 2 + 1, y * 2),
+                        (z + 1, x * 2, y * 2 + 1),
+                        (z + 1, x * 2 + 1, y * 2 + 1),
+                    ];
+                    // Subdivide ONLY when all 4 children exist (guarantees exact crack-free partition!)
+                    if children.iter().all(|c| cols.contains_key(c)) {
+                        for (cz, cx, cy) in children {
+                            emit_quad(
+                                cz, cx, cy, region_id, version, outer_z, avail_max_z, core_r,
+                                cols, dist_fn, seen, found,
+                            );
+                        }
+                        return;
+                    }
+                }
+
+                if let Some(hs) = cols.get(&(z, x, y)) {
+                    for &h in hs {
+                        let tk = FlyoverTileKey {
+                            region_id,
+                            version,
+                            z,
+                            x,
+                            y,
+                            h,
+                        };
+                        if seen.insert(tk) {
+                            found.push(tk);
+                        }
+                    }
+                }
+            }
+
+            for ox in ox_min..=ox_max {
+                for oy in oy_min..=oy_max {
+                    emit_quad(
+                        outer_z,
+                        ox,
+                        oy,
+                        region.region_id,
+                        region.version,
+                        outer_z,
+                        avail_max_z,
+                        core_r,
+                        &cols,
+                        &tile_edge_dist_m,
+                        &mut seen,
+                        &mut found,
+                    );
+                }
+            }
+
+            if !found.is_empty() {
+                // Stream highest-detail core tiles FIRST (h=0 before h>0 so ground anchor aligns cleanly!)
+                found.sort_by(|a, b| {
+                    let da = tile_edge_dist_m(a.z, a.x, a.y);
+                    let db = tile_edge_dist_m(b.z, b.x, b.y);
+                    b.z.cmp(&a.z)
+                        .then_with(|| a.h.cmp(&b.h))
+                        .then_with(|| da.total_cmp(&db))
+                });
+                return Ok((Some(region.clone()), found));
+            }
+        }
+
+        self.discover_tiles_around(lat_deg, lon_deg, outer_z, outer_radius_tiles)
+            .await
+    }
+
     /// Fetch and decode one `style=15` `C3M\x03` v3.7 3D photogrammetry tile (write-once disk cache).
     pub async fn fetch_tile_mesh(&self, key: FlyoverTileKey) -> Result<Option<C3mTile>, String> {
         let path = self.cache_dir.join("c3m").join(format!(
@@ -2666,6 +2853,23 @@ impl SyncFlyoverClient {
     ) -> Result<(Option<FlyoverRegion>, Vec<FlyoverTileKey>), String> {
         self.rt
             .block_on(self.inner.discover_tiles_around(lat, lon, target_z, radius_tiles))
+    }
+
+    pub fn discover_multilod_tiles_around(
+        &self,
+        lat: f64,
+        lon: f64,
+        max_z: u32,
+        outer_radius_tiles: u32,
+        core_radius_m: f64,
+    ) -> Result<(Option<FlyoverRegion>, Vec<FlyoverTileKey>), String> {
+        self.rt.block_on(self.inner.discover_multilod_tiles_around(
+            lat,
+            lon,
+            max_z,
+            outer_radius_tiles,
+            core_radius_m,
+        ))
     }
 
     /// Concurrently fetch, Edgebreaker-decode, HEIC-decode, and ENU-transform a batch of tiles.

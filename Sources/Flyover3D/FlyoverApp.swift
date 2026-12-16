@@ -306,7 +306,13 @@ struct Flyover3DApp {
             ]
 
             for preset in streetPresets {
-                store.loadBlockingForPreview(preset: preset)
+                store.loadBlockingForPreview(preset: preset, useMultiLodZ20: true)
+                let zCounts = Dictionary(grouping: store.loadedTiles, by: { $0.key.z })
+                    .mapValues(\.count)
+                    .sorted { $0.key > $1.key }
+                    .map { "z\($0.key):\($0.value)" }
+                    .joined(separator: " ")
+                print("[Multi-LOD \(preset.id)] Loaded \(store.loadedTiles.count) tiles (\(zCounts)), \(store.totalTriangles) tris")
                 renderer.uploadTilesIfNeeded(store.loadedTiles, revision: store.sceneRevision)
                 let span = store.elevationSpanMeters
                 renderer.minUpMeters = span.0
@@ -354,26 +360,47 @@ struct Flyover3DApp {
                             }
                         }
                         let meshMs = (CFAbsoluteTimeGetCurrent() - tMesh) * 1000.0
-                        print(String(format: "[4K City %@] Baked %d 360° cubemaps + dual-depth (%@) in %.0f ms", preset.id, renderer.currentStreetMeshStopCount, bestDay, meshMs))
+                        let tTsdf = CFAbsoluteTimeGetCurrent()
+                        let fused = fuseStreetStopsTsdf(
+                            stops: renderer.currentTsdfStopInputs(),
+                            voxelSize: 0.22,
+                            maxRangeM: 34.0
+                        )
+                        renderer.uploadFusedStreetMesh(fused)
+                        let tsdfMs = (CFAbsoluteTimeGetCurrent() - tTsdf) * 1000.0
+                        print(String(
+                            format: "[4K City %@] Baked %d 360° cubemaps (%@) in %.0f ms + TSDF fused %d tris (%d bricks) in %.0f ms",
+                            preset.id, renderer.currentStreetMeshStopCount, bestDay, meshMs,
+                            fused.triangleCount, fused.activeBricks, tsdfMs
+                        ))
                         if let eye = firstEye {
-                            // 0) Raw Flyover baseline at street level (for direct A/B comparison!)
+                            // 0) Raw Flyover z20 Multi-LOD baseline at street level (for direct A/B comparison!)
                             let pStreet = FreeCameraPose.fromYawPitchRoll(eye: eye, yawDeg: firstHeading, pitchDeg: 8.0, fovYDeg: 62.0)
                             renderer.showStreetMesh = false
                             try? renderer.renderPreviewPNG(width: 1280, height: 800, to: outURL.appendingPathComponent("raw-\(preset.id)-street.png"), poseOverride: pStreet)
 
-                            // 1) Watertight 4K City at sidewalk/street eye level (2 m)
+                            // 1) Fused z20 + Carved + TSDF + 4K City at sidewalk/street eye level (2 m)
                             renderer.showStreetMesh = true
                             try? renderer.renderPreviewPNG(width: 1280, height: 800, to: outURL.appendingPathComponent("proj4k-\(preset.id)-street.png"), poseOverride: pStreet)
 
-                            // 2) Hovering 6 m above road, shifted laterally (matches user's exact street hover angle!)
+                            // 2) Hovering 6 m above road, shifted laterally (novel off-road angle!)
                             let pHover = FreeCameraPose.fromYawPitchRoll(eye: eye + SIMD3<Float>(3.0, 4.0, 5.5), yawDeg: firstHeading + 16.0, pitchDeg: -6.0, fovYDeg: 62.0)
                             try? renderer.renderPreviewPNG(width: 1280, height: 800, to: outURL.appendingPathComponent("proj4k-\(preset.id)-hover6m.png"), poseOverride: pHover)
 
-                            // 3) Mid-air 28 m oblique glide
+                            // 3) Side-street 10 m elevated cross-angle looking across trees & facades
+                            let pSide: FreeCameraPose
+                            if preset.id == "vauxhall" {
+                                pSide = FreeCameraPose.fromYawPitchRoll(eye: eye + SIMD3<Float>(8.0, 14.0, 9.5), yawDeg: firstHeading + 26.0, pitchDeg: -10.0, fovYDeg: 62.0)
+                            } else {
+                                pSide = FreeCameraPose.fromYawPitchRoll(eye: eye + SIMD3<Float>(-5.0, -6.0, 8.5), yawDeg: firstHeading - 28.0, pitchDeg: -10.0, fovYDeg: 62.0)
+                            }
+                            try? renderer.renderPreviewPNG(width: 1280, height: 800, to: outURL.appendingPathComponent("proj4k-\(preset.id)-angle10m.png"), poseOverride: pSide)
+
+                            // 4) Mid-air 28 m oblique glide
                             let pMid = FreeCameraPose.fromYawPitchRoll(eye: eye + SIMD3<Float>(0.0, 0.0, 28.0), yawDeg: firstHeading + 12.0, pitchDeg: -26.0, fovYDeg: 58.0)
                             try? renderer.renderPreviewPNG(width: 1280, height: 800, to: outURL.appendingPathComponent("proj4k-\(preset.id)-mid28m.png"), poseOverride: pMid)
 
-                            // 4) Bird's-eye Flyover overview (must be 100% untouched razor-sharp Flyover C3M!)
+                            // 5) Bird's-eye Flyover overview (must be 100% crisp z20 Multi-LOD Flyover!)
                             renderer.snapCamera(yawDeg: preset.initialYawDeg, pitchDeg: preset.initialPitchDeg, distance: preset.initialDistance, target: SIMD3<Float>(0, 0, preset.initialTargetHeight))
                             renderer.freeCameraPose = nil
                             try? renderer.renderPreviewPNG(width: 1280, height: 800, to: outURL.appendingPathComponent("proj4k-\(preset.id)-birdseye.png"))

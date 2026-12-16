@@ -262,10 +262,11 @@ fragment float4 mesh_fragment(
     return shadeMeshFragment(in, u, atlasTex, atlasSamp);
 }
 
-// ---------------- Watertight 4K Projective Street Re-Texturing on Flyover C3M ----------------
+// ---------------- Watertight 4K Projective Street Re-Texturing + Free-Space Carving + TSDF Fused Street ----------------
 
 struct StreetProjUniforms {
-    float4 meta;       // x = global facade blend (0..1), y = active stop count (0..8), z = ground street blend (0..1)
+    float4 meta;       // x = global facade blend (0..1), y = active stop count (0..8), z = ground street blend (0..1), w = carveEnable (0 or 1)
+    float4 aerialTone; // xyz = linear RGB exposure/WB gain matching C3M z20 to Look Around, w = unused
     float4 stopEye[8]; // xyz = stop eye ENU, w = proximity boost
 };
 
@@ -286,6 +287,23 @@ static inline float2 sampleDualDepth(
     return d7.sample(nearestSamp, dir).rg;
 }
 
+static inline float sampleSingleDepth(
+    int k,
+    float3 dir,
+    sampler nearestSamp,
+    texturecube<float> m0, texturecube<float> m1, texturecube<float> m2, texturecube<float> m3,
+    texturecube<float> m4, texturecube<float> m5, texturecube<float> m6, texturecube<float> m7
+) {
+    if (k == 0) return m0.sample(nearestSamp, dir).r;
+    if (k == 1) return m1.sample(nearestSamp, dir).r;
+    if (k == 2) return m2.sample(nearestSamp, dir).r;
+    if (k == 3) return m3.sample(nearestSamp, dir).r;
+    if (k == 4) return m4.sample(nearestSamp, dir).r;
+    if (k == 5) return m5.sample(nearestSamp, dir).r;
+    if (k == 6) return m6.sample(nearestSamp, dir).r;
+    return m7.sample(nearestSamp, dir).r;
+}
+
 static inline float4 sampleColorCube(
     int k,
     float3 dir,
@@ -301,6 +319,58 @@ static inline float4 sampleColorCube(
     if (k == 5) return c5.sample(atlasSamp, dir);
     if (k == 6) return c6.sample(atlasSamp, dir);
     return c7.sample(atlasSamp, dir);
+}
+
+static inline void resolveConsensusColor(
+    int candCount,
+    thread const float3* candCol,
+    thread const float*  candW,
+    float3 fallbackSrgb,
+    bool   hasFallbackColor,
+    thread float3& outRgb,
+    thread float&  outW
+) {
+    outRgb = float3(0.0);
+    outW   = 0.0;
+    if (candCount >= 3) {
+        float agree[8];
+        float bestAgree = 0.0;
+        for (int i = 0; i < candCount; ++i) {
+            float a = 0.0;
+            for (int j = 0; j < candCount; ++j) {
+                if (i == j) continue;
+                float3 dc = candCol[i] - candCol[j];
+                a += exp(-dot(dc, dc) * 18.0);
+            }
+            agree[i] = a;
+            bestAgree = max(bestAgree, a);
+        }
+        for (int i = 0; i < candCount; ++i) {
+            float rel = agree[i] / max(bestAgree, 1e-4);
+            float wCons = smoothstep(0.28, 0.78, rel);
+            float wi = candW[i] * wCons;
+            outRgb += candCol[i] * wi;
+            outW   += wi;
+        }
+    } else if (candCount == 2) {
+        float3 d01 = candCol[0] - candCol[1];
+        if (hasFallbackColor && dot(d01, d01) > 0.14) {
+            float3 e0 = candCol[0] - fallbackSrgb;
+            float3 e1 = candCol[1] - fallbackSrgb;
+            float s0 = exp(-dot(e0, e0) * 6.0);
+            float s1 = exp(-dot(e1, e1) * 6.0);
+            float w0 = candW[0] * s0;
+            float w1 = candW[1] * s1;
+            outRgb = candCol[0] * w0 + candCol[1] * w1;
+            outW   = w0 + w1;
+        } else {
+            outRgb = candCol[0] * candW[0] + candCol[1] * candW[1];
+            outW   = candW[0] + candW[1];
+        }
+    } else if (candCount == 1) {
+        outRgb = candCol[0] * candW[0];
+        outW   = candW[0];
+    }
 }
 
 fragment float4 mesh_projective_fragment(
@@ -349,10 +419,19 @@ fragment float4 mesh_projective_fragment(
 
     int stopCount = int(round(sp.meta.y));
     if (stopCount > 0 && sp.meta.x > 0.005) {
+        // Stage 3: Harmonize aerial C3M z20 white balance & exposure smoothly to Look Around daylight!
+        shadedLin *= mix(float3(1.0), sp.aerialTone.rgb, sp.meta.x * 0.85);
+
         float3 candCol[8];
         float  candW[8];
         int    candCount = 0;
         float  maxConf = 0.0;
+
+        // Stage 2: Multi-Stop Free-Space Carving votes (carves fake C3M under-tree pyramids & roadside blobs!)
+        int   carveVotes = 0;
+        int   strongCarveVotes = 0;
+        int   solidVotes = 0;
+        float nearestEyeZ = sp.stopEye[0].z;
 
         for (int k = 0; k < 8; ++k) {
             if (k >= stopCount) break;
@@ -362,11 +441,30 @@ fragment float4 mesh_projective_fragment(
             if (r < 1.2 || r > 84.0) continue;
             float3 rayEnu = d / r;
 
+            // Sample Dual-Depth Cube (.r = carved C3M+TSDF occlusion, .g = MCP4 real-world depth)
+            float2 dDual = sampleDualDepth(
+                k, rayEnu, nearestSamp,
+                depthCube0, depthCube1, depthCube2, depthCube3,
+                depthCube4, depthCube5, depthCube6, depthCube7
+            );
+            float rC3mOcc = dDual.r;
+            float rMcp4   = dDual.g;
+
+            // Accumulate free-space carving votes strictly above road floor (never carve flat asphalt!)
+            if (sp.meta.w > 0.5 && r >= 1.5 && r <= 34.0 && rayEnu.z > -0.28 && in.worldPos.z > eyeK.z - 1.35) {
+                if (rMcp4 > 1.5) {
+                    if (abs(r - rMcp4) <= 1.25) {
+                        solidVotes++;
+                    } else if (r < rMcp4 - 1.15) {
+                        carveVotes++;
+                        if (r < rMcp4 - 2.1) {
+                            strongCarveVotes++;
+                        }
+                    }
+                }
+            }
+
             // 1. Surface class & facing-normal gate:
-            //    - Rooftops (N.z > 0.62 && worldPos.z > eyeK.z): facing < 0 -> stay 100% crisp aerial Flyover!
-            //    - Horizontal ground (roads/sidewalks): only project steeply nearby at sidewalk height so
-            //      vertical bollards/curbs/barriers NEVER smear horizontally across flat streets!
-            //    - Vertical building facades: crisp 4K Look Around from 2 m all the way up to 145 m!
             bool isGround = (N.z > 0.62 && in.worldPos.z < eyeK.z - 0.35);
             if (isGround && (sp.meta.z < 0.01 || r > 18.0)) continue;
 
@@ -377,16 +475,7 @@ fragment float4 mesh_projective_fragment(
             // 2. Skip Look Around capture car footprint directly beneath stop mast
             if (rayEnu.z < -0.62 && r < 4.5) continue;
 
-            // 3. Dual-Depth Gate: C3M occlusion shadow cube (.r) + MCP4 real-world surface depth (.g)
-            float2 dDual = sampleDualDepth(
-                k, rayEnu, nearestSamp,
-                depthCube0, depthCube1, depthCube2, depthCube3,
-                depthCube4, depthCube5, depthCube6, depthCube7
-            );
-            float rC3mOcc = dDual.r;
-            float rMcp4   = dDual.g;
-
-            // 3a. Reject surfaces hidden behind another C3M building from stop_k's viewpoint
+            // 3a. Reject surfaces hidden behind another building from stop_k's viewpoint
             float occBias = isGround ? max(1.2, 0.08 * r) : max(2.0, 0.07 * r);
             if (r > rC3mOcc + occBias) continue;
 
@@ -397,8 +486,7 @@ fragment float4 mesh_projective_fragment(
             if (depthDiff > maxDiff) continue;
             float wDepth = 1.0 - smoothstep(maxDiff * 0.40, maxDiff, depthDiff);
 
-            // 3c. Silhouette-edge guard: sample ±0.55° horizontal tangent in depthCube so foreground
-            //     poles/corners/sky edges never bleed onto distant walls behind them!
+            // 3c. Silhouette-edge guard: sample ±0.55° horizontal tangent in depthCube
             float3 horizTan = normalize(float3(-rayEnu.y, rayEnu.x, 0.0) + float3(1e-5, 0.0, 0.0));
             float2 dL = sampleDualDepth(
                 k, normalize(rayEnu - horizTan * 0.0095), nearestSamp,
@@ -449,50 +537,18 @@ fragment float4 mesh_projective_fragment(
             }
         }
 
-        // 6. Multi-view pairwise median consensus: automatically erases moving cars, vans, & red London
-        //    buses that only appear in 1-2 stops while preserving every genuine building facade & sign!
-        float3 projRgb = float3(0.0);
-        float  projW   = 0.0;
-        if (candCount >= 3) {
-            float agree[8];
-            float bestAgree = 0.0;
-            for (int i = 0; i < candCount; ++i) {
-                float a = 0.0;
-                for (int j = 0; j < candCount; ++j) {
-                    if (i == j) continue;
-                    float3 dc = candCol[i] - candCol[j];
-                    a += exp(-dot(dc, dc) * 18.0);
-                }
-                agree[i] = a;
-                bestAgree = max(bestAgree, a);
+        // Execute multi-stop free-space carve strictly on fake C3M low under-tree curtains!
+        // Never carve architectural stone/glass walls -> guarantees ZERO sky holes in buildings!
+        if (sp.meta.w > 0.5 && solidVotes == 0) {
+            bool carveTreeCurtain = isC3mTree && (in.worldPos.z < nearestEyeZ + 4.4) && (carveVotes >= 2);
+            if (carveTreeCurtain) {
+                discard_fragment();
             }
-            for (int i = 0; i < candCount; ++i) {
-                float rel = agree[i] / max(bestAgree, 1e-4);
-                float wCons = smoothstep(0.28, 0.78, rel);
-                float wi = candW[i] * wCons;
-                projRgb += candCol[i] * wi;
-                projW   += wi;
-            }
-        } else if (candCount == 2) {
-            float3 d01 = candCol[0] - candCol[1];
-            if (dot(d01, d01) > 0.14) {
-                // Strong 2-stop disagreement (e.g. moving vehicle in one view): break tie with aerial C3M!
-                float3 e0 = candCol[0] - texSrgb;
-                float3 e1 = candCol[1] - texSrgb;
-                float s0 = exp(-dot(e0, e0) * 6.0);
-                float s1 = exp(-dot(e1, e1) * 6.0);
-                float w0 = candW[0] * s0;
-                float w1 = candW[1] * s1;
-                projRgb = candCol[0] * w0 + candCol[1] * w1;
-                projW   = w0 + w1;
-            } else {
-                projRgb = candCol[0] * candW[0] + candCol[1] * candW[1];
-                projW   = candW[0] + candW[1];
-            }
-        } else if (candCount == 1) {
-            projRgb = candCol[0] * candW[0];
-            projW   = candW[0];
         }
+
+        float3 projRgb;
+        float  projW;
+        resolveConsensusColor(candCount, candCol, candW, texSrgb, true, projRgb, projW);
 
         if (projW > 1e-5) {
             float3 streetSrgb = clamp(projRgb / projW, 0.0, 1.0);
@@ -510,6 +566,155 @@ fragment float4 mesh_projective_fragment(
     float3 outLin = mix(shadedLin, fogSkyLin, fogAmount);
     float3 outSrgb = pow(max(outLin, 0.0), float3(1.0 / 2.2));
     return float4(outSrgb, 1.0);
+}
+
+// ---------------- Watertight Sparse-TSDF Fused Street Mesh Pass ----------------
+
+struct FusedStreetOut {
+    float4 position [[position]];
+    float3 worldPos;
+    float3 normal;
+};
+
+vertex FusedStreetOut fused_street_vertex(
+    uint vid [[vertex_id]],
+    const device packed_float3* positions [[buffer(0)]],
+    const device packed_float3* normals   [[buffer(1)]],
+    constant SceneUniforms& u             [[buffer(2)]]
+) {
+    float3 p = float3(positions[vid]);
+    FusedStreetOut o;
+    o.position = u.viewProj * float4(p, 1.0);
+    o.worldPos = p;
+    o.normal = float3(normals[vid]);
+    return o;
+}
+
+fragment float4 fused_street_fragment(
+    FusedStreetOut in [[stage_in]],
+    constant SceneUniforms& u           [[buffer(0)]],
+    constant StreetProjUniforms& sp     [[buffer(1)]],
+    texturecube<float> colorCube0       [[texture(1)]],
+    texturecube<float> colorCube1       [[texture(2)]],
+    texturecube<float> colorCube2       [[texture(3)]],
+    texturecube<float> colorCube3       [[texture(4)]],
+    texturecube<float> colorCube4       [[texture(5)]],
+    texturecube<float> colorCube5       [[texture(6)]],
+    texturecube<float> colorCube6       [[texture(7)]],
+    texturecube<float> colorCube7       [[texture(8)]],
+    texturecube<float> depthCube0       [[texture(9)]],
+    texturecube<float> depthCube1       [[texture(10)]],
+    texturecube<float> depthCube2       [[texture(11)]],
+    texturecube<float> depthCube3       [[texture(12)]],
+    texturecube<float> depthCube4       [[texture(13)]],
+    texturecube<float> depthCube5       [[texture(14)]],
+    texturecube<float> depthCube6       [[texture(15)]],
+    texturecube<float> depthCube7       [[texture(16)]],
+    sampler atlasSamp                   [[sampler(0)]],
+    sampler nearestSamp                 [[sampler(1)]]
+) {
+    int stopCount = int(round(sp.meta.y));
+    if (stopCount <= 0 || sp.meta.x <= 0.05) discard_fragment();
+
+    float3 N = normalize(in.normal);
+    float3 sunDir = normalize(u.sunDirAndMode.xyz);
+    float3 viewVec = in.worldPos - u.cameraPosAndFog.xyz;
+    float dist = length(viewVec);
+    float3 viewDir = viewVec / max(dist, 1e-4);
+    if (dot(N, -viewDir) < 0.0) {
+        N = -N;
+    }
+
+    float3 candCol[8];
+    float  candW[8];
+    int    candCount = 0;
+
+    for (int k = 0; k < 8; ++k) {
+        if (k >= stopCount) break;
+        float3 eyeK = sp.stopEye[k].xyz;
+        float3 d = in.worldPos - eyeK;
+        float r = length(d);
+        if (r < 1.2 || r > 42.0) continue;
+        float3 rayEnu = d / r;
+
+        bool isGround = (N.z > 0.65 && in.worldPos.z < eyeK.z - 0.35);
+        if (isGround && (sp.meta.z < 0.02 || r > 18.0)) continue;
+
+        float facing = dot(N, -rayEnu);
+        float minFace = isGround ? 0.16 : 0.12;
+        if (facing < minFace) continue;
+        if (rayEnu.z < -0.62 && r < 4.5) continue;
+
+        float2 dDual = sampleDualDepth(
+            k, rayEnu, nearestSamp,
+            depthCube0, depthCube1, depthCube2, depthCube3,
+            depthCube4, depthCube5, depthCube6, depthCube7
+        );
+        float rMcp4 = dDual.g;
+        if (rMcp4 < 0.8) continue;
+        float depthDiff = abs(r - rMcp4);
+        float maxDiff = isGround ? max(1.2, 0.14 * r) : max(2.2, 0.16 * r);
+        if (depthDiff > maxDiff) continue;
+
+        float4 sCol = sampleColorCube(
+            k, rayEnu, atlasSamp,
+            colorCube0, colorCube1, colorCube2, colorCube3,
+            colorCube4, colorCube5, colorCube6, colorCube7
+        );
+        if (sCol.a < 0.72) continue;
+
+        // Suppress overcast sky-through-branches snow on upper TSDF foliage/edges
+        float3 horizTan = normalize(float3(-rayEnu.y, rayEnu.x, 0.0) + float3(1e-5, 0.0, 0.0));
+        float2 dL = sampleDualDepth(
+            k, normalize(rayEnu - horizTan * 0.011), nearestSamp,
+            depthCube0, depthCube1, depthCube2, depthCube3,
+            depthCube4, depthCube5, depthCube6, depthCube7
+        );
+        float2 dR = sampleDualDepth(
+            k, normalize(rayEnu + horizTan * 0.011), nearestSamp,
+            depthCube0, depthCube1, depthCube2, depthCube3,
+            depthCube4, depthCube5, depthCube6, depthCube7
+        );
+        if ((dL.g < 0.8 || dR.g < 0.8) && in.worldPos.z > eyeK.z + 1.4) {
+            float sMax = max(sCol.r, max(sCol.g, sCol.b));
+            float sMin = min(sCol.r, min(sCol.g, sCol.b));
+            float sLum = dot(sCol.rgb, float3(0.299, 0.587, 0.114));
+            if (sLum > 0.58 && (sMax - sMin) < 0.22) continue;
+        }
+
+        float wDepth = 1.0 - smoothstep(maxDiff * 0.4, maxDiff, depthDiff);
+        float wFace  = smoothstep(minFace, minFace + 0.25, facing);
+        float wRange = 1.0 - smoothstep(24.0, 40.0, r);
+        float wMask  = smoothstep(0.72, 0.96, sCol.a);
+        float wDist  = 1.0 / (1.0 + 0.015 * r * r);
+        float w = sp.stopEye[k].w * wDist * wFace * wRange * wDepth * wMask;
+        if (w > 1e-6 && candCount < 8) {
+            candCol[candCount] = sCol.rgb;
+            candW[candCount]   = w;
+            candCount++;
+        }
+    }
+
+    float3 projRgb;
+    float  projW;
+    resolveConsensusColor(candCount, candCol, candW, float3(0.5), false, projRgb, projW);
+    if (projW <= 1e-5) discard_fragment();
+
+    float3 streetSrgb = clamp(projRgb / projW, 0.0, 1.0);
+    // Reject residual bright sky fringe on upper fused canopy shells
+    if (in.worldPos.z > sp.stopEye[0].z + 2.2) {
+        float lum = dot(streetSrgb, float3(0.299, 0.587, 0.114));
+        float sat = max(streetSrgb.r, max(streetSrgb.g, streetSrgb.b)) - min(streetSrgb.r, min(streetSrgb.g, streetSrgb.b));
+        if (lum > 0.78 && sat < 0.10) discard_fragment();
+    }
+    float3 shadedLin = pow(max(streetSrgb, 0.0), float3(2.2));
+
+    float fogAmount = 1.0 - exp(-dist * u.cameraPosAndFog.w);
+    fogAmount = clamp(fogAmount * 0.85, 0.0, 0.82);
+    float3 fogSkySrgb = skyColorForDir(normalize(float3(viewDir.x, viewDir.y, max(viewDir.z, 0.02))), sunDir);
+    float3 fogSkyLin = pow(max(fogSkySrgb, 0.0), float3(2.2));
+    float3 outLin = mix(shadedLin, fogSkyLin, fogAmount);
+    return float4(pow(max(outLin, 0.0), float3(1.0 / 2.2)), 1.0);
 }
 
 // ---------------- Dual-Target G-Buffer (Color + Exact ENU World-XYZ) ----------------
@@ -761,11 +966,14 @@ fragment float4 cube_pano_bake_fragment(
 struct RadialDepthUniforms {
     float4x4 viewProj;
     float4   eyeAndMinR; // xyz = stop eye ENU, w = minimum valid radius (m)
+    float4   carveMeta;  // x = carveStopCount (0..8), y = enableCarve (0 or 1), z = nearestEyeZ
+    float4   carveEye[8];// xyz = nearby stop eyes for shadow-cube free-space carving
 };
 
 struct RadialDepthOut {
     float4 position [[position]];
     float3 relPos;
+    float3 worldPos;
 };
 
 vertex RadialDepthOut radial_depth_vertex(
@@ -777,15 +985,53 @@ vertex RadialDepthOut radial_depth_vertex(
     RadialDepthOut o;
     o.position = u.viewProj * float4(p, 1.0);
     o.relPos = p - u.eyeAndMinR.xyz;
+    o.worldPos = p;
     return o;
 }
 
 fragment float4 radial_depth_c3m_fragment(
     RadialDepthOut in [[stage_in]],
-    constant RadialDepthUniforms& u [[buffer(0)]]
+    constant RadialDepthUniforms& u [[buffer(0)]],
+    texturecube<float> mcp4Cube0    [[texture(0)]],
+    texturecube<float> mcp4Cube1    [[texture(1)]],
+    texturecube<float> mcp4Cube2    [[texture(2)]],
+    texturecube<float> mcp4Cube3    [[texture(3)]],
+    texturecube<float> mcp4Cube4    [[texture(4)]],
+    texturecube<float> mcp4Cube5    [[texture(5)]],
+    texturecube<float> mcp4Cube6    [[texture(6)]],
+    texturecube<float> mcp4Cube7    [[texture(7)]],
+    sampler nearestSamp             [[sampler(0)]]
 ) {
     float rDist = length(in.relPos);
     if (rDist < u.eyeAndMinR.w) discard_fragment();
+
+    // Carve only low roadside tree-curtain blockers (< +4.2 m) where 3+ street stops see > 2.4 m straight through
+    int cCount = int(round(u.carveMeta.x));
+    if (u.carveMeta.y > 0.5 && cCount >= 3 && in.worldPos.z < u.carveMeta.z + 4.2) {
+        int solidVotes = 0;
+        int strongCarve = 0;
+        for (int k = 0; k < 8; ++k) {
+            if (k >= cCount) break;
+            float3 eyeK = u.carveEye[k].xyz;
+            float3 dk = in.worldPos - eyeK;
+            float rk = length(dk);
+            if (rk < 1.5 || rk > 34.0) continue;
+            float3 dirK = dk / rk;
+            if (dirK.z < -0.28 || in.worldPos.z <= eyeK.z - 1.35) continue;
+            float rM = sampleSingleDepth(
+                k, dirK, nearestSamp,
+                mcp4Cube0, mcp4Cube1, mcp4Cube2, mcp4Cube3,
+                mcp4Cube4, mcp4Cube5, mcp4Cube6, mcp4Cube7
+            );
+            if (rM > 1.5) {
+                if (abs(rk - rM) <= 1.5) solidVotes++;
+                else if (rk < rM - 2.4) strongCarve++;
+            }
+        }
+        if (solidVotes == 0 && strongCarve >= 3) {
+            discard_fragment();
+        }
+    }
     return float4(rDist, 0.0, 0.0, 1.0);
 }
 
@@ -796,6 +1042,15 @@ fragment float4 radial_depth_mcp4_fragment(
     float rDist = length(in.relPos);
     if (rDist < u.eyeAndMinR.w || rDist > 88.0) discard_fragment();
     return float4(0.0, rDist, 0.0, 1.0);
+}
+
+fragment float4 radial_depth_mcp4_single_fragment(
+    RadialDepthOut in [[stage_in]],
+    constant RadialDepthUniforms& u [[buffer(0)]]
+) {
+    float rDist = length(in.relPos);
+    if (rDist < u.eyeAndMinR.w || rDist > 88.0) discard_fragment();
+    return float4(rDist, 0.0, 0.0, 1.0);
 }
 
 // ---------------- MCP4 Pinhole Depth Map (used by 3DGS depth & open-sky supervision) ----------------
@@ -937,6 +1192,7 @@ private struct SplatCompositeUniforms {
 
 private struct StreetProjUniforms {
     var meta: SIMD4<Float>
+    var aerialTone: SIMD4<Float>
     var stopEye0: SIMD4<Float>
     var stopEye1: SIMD4<Float>
     var stopEye2: SIMD4<Float>
@@ -950,6 +1206,33 @@ private struct StreetProjUniforms {
 private struct RadialDepthUniforms {
     var viewProj: simd_float4x4
     var eyeAndMinR: SIMD4<Float>
+    var carveMeta: SIMD4<Float>
+    var carveEye0: SIMD4<Float>
+    var carveEye1: SIMD4<Float>
+    var carveEye2: SIMD4<Float>
+    var carveEye3: SIMD4<Float>
+    var carveEye4: SIMD4<Float>
+    var carveEye5: SIMD4<Float>
+    var carveEye6: SIMD4<Float>
+    var carveEye7: SIMD4<Float>
+
+    static func plain(viewProj: simd_float4x4, eye: SIMD3<Float>, minR: Float) -> RadialDepthUniforms {
+        RadialDepthUniforms(
+            viewProj: viewProj,
+            eyeAndMinR: SIMD4<Float>(eye.x, eye.y, eye.z, minR),
+            carveMeta: .zero,
+            carveEye0: .zero, carveEye1: .zero, carveEye2: .zero, carveEye3: .zero,
+            carveEye4: .zero, carveEye5: .zero, carveEye6: .zero, carveEye7: .zero
+        )
+    }
+}
+
+private struct GPUFusedStreetMesh {
+    let posBuffer: MTLBuffer
+    let normBuffer: MTLBuffer
+    let indexBuffer: MTLBuffer
+    let indexCount: Int
+    let triangleCount: Int
 }
 
 private struct MCP4DepthUniforms {
@@ -959,18 +1242,22 @@ private struct MCP4DepthUniforms {
     var stopEye: SIMD4<Float>
 }
 
-/// GPU-baked 360° 4K Look Around cubemap + dual-depth (`C3M` occlusion + `MCP4` real-world depth)
-/// projector used to re-texture watertight Flyover `C3M` 3D buildings & roads at 120 FPS!
+/// GPU-baked 360° 4K Look Around cubemap + dual-depth (`C3M` carved occlusion + `MCP4` real-world depth)
+/// projector used to re-texture watertight Flyover `C3M` 3D buildings & fused TSDF street geometry at 120 FPS!
 struct GPUStreetMeshStop {
     let imdataId: UInt64
     let stop: FfiMuninStop
     let eyeEnu: SIMD3<Float>
     let lod: UInt32
     let colorCube: MTLTexture   // 1024x1024x6 (LOD 3) or 1536x1536x6 (LOD 2) mipmapped 4K cubemap
-    let depthCube: MTLTexture   // 256x256x6 .rg32Float (.r = C3M occlusion dist, .g = MCP4 surface dist)
-    let posBuffer: MTLBuffer    // kept for instant C3M shadow re-bake if user changes Flyover zoom
+    let depthCube: MTLTexture   // 512x512x6 .rg32Float (.r = carved C3M+TSDF occlusion, .g = MCP4 depth)
+    let mcp4Cube: MTLTexture    // 256x256x6 .r32Float read-only MCP4 depth for hazard-free shadow carving
+    let posBuffer: MTLBuffer
     let indexBuffer: MTLBuffer
     let indexCount: Int
+    let rawPositionsBytes: Data // kept for background Rust Sparse-TSDF volumetric street mesh fusion
+    let rawIndicesBytes: Data
+    let meanFacadeLinRgb: SIMD3<Float>
 }
 
 private struct GPUSubmesh {
@@ -1002,15 +1289,19 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
     private let splatCompositePipeline: MTLRenderPipelineState
     private let mcp4DepthPipeline: MTLRenderPipelineState
     private let projectiveMeshPipeline: MTLRenderPipelineState
+    private let fusedStreetPipeline: MTLRenderPipelineState
     private let cubePanoBakePipeline: MTLRenderPipelineState
     private let radialDepthC3mPipeline: MTLRenderPipelineState
     private let radialDepthMcp4Pipeline: MTLRenderPipelineState
+    private let radialDepthMcp4SinglePipeline: MTLRenderPipelineState
 
     /// Shared native Metal 3D Gaussian Splatting engine (rendering & GPU training).
     let splatEngine: GaussianSplatEngine?
 
     private let skyDepthState: MTLDepthStencilState
     private let meshDepthState: MTLDepthStencilState
+    private let c3mMarkStencilDepthState: MTLDepthStencilState
+    private let fusedFillStencilDepthState: MTLDepthStencilState
     private let wireDepthState: MTLDepthStencilState
     private let sampler: MTLSamplerState
     private let linearSampler: MTLSamplerState
@@ -1018,12 +1309,16 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
     private let fallbackTexture: MTLTexture
     private let fallbackColorCube: MTLTexture
     private let fallbackDepthCube: MTLTexture
+    private let fallbackSingleDepthCube: MTLTexture
 
-    // Instant Watertight 4K Projective Street-to-Sky Cubemaps (Dual-Depth C3M + MCP4!)
+    // Instant Watertight 4K Projective Street-to-Sky Cubemaps + Sparse-TSDF Fused Street Mesh
     private var streetMeshStops: [UInt64: GPUStreetMeshStop] = [:]
+    private var fusedStreetMesh: GPUFusedStreetMesh?
     private var cubeBakeDepthTex: MTLTexture?
+    private var aerialMeanLinRgb: SIMD3<Float> = SIMD3<Float>(0.28, 0.28, 0.28)
     var showStreetMesh: Bool = true
     var currentStreetMeshStopCount: Int { streetMeshStops.count }
+    var fusedStreetTriangleCount: Int { fusedStreetMesh?.triangleCount ?? 0 }
 
     private var gpuTiles: [GPUTile] = []
     private var uploadedRevision: UInt64 = 0
@@ -1090,14 +1385,16 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
             skyDesc.vertexFunction = lib.makeFunction(name: "sky_vertex")
             skyDesc.fragmentFunction = lib.makeFunction(name: "sky_fragment")
             skyDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
-            skyDesc.depthAttachmentPixelFormat = .depth32Float
+            skyDesc.depthAttachmentPixelFormat = .depth32Float_stencil8
+            skyDesc.stencilAttachmentPixelFormat = .depth32Float_stencil8
             self.skyPipeline = try device.makeRenderPipelineState(descriptor: skyDesc)
 
             let meshDesc = MTLRenderPipelineDescriptor()
             meshDesc.vertexFunction = lib.makeFunction(name: "mesh_vertex")
             meshDesc.fragmentFunction = lib.makeFunction(name: "mesh_fragment")
             meshDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
-            meshDesc.depthAttachmentPixelFormat = .depth32Float
+            meshDesc.depthAttachmentPixelFormat = .depth32Float_stencil8
+            meshDesc.stencilAttachmentPixelFormat = .depth32Float_stencil8
             self.meshPipeline = try device.makeRenderPipelineState(descriptor: meshDesc)
 
             let wireDesc = MTLRenderPipelineDescriptor()
@@ -1108,7 +1405,8 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
             wireDesc.colorAttachments[0].rgbBlendOperation = .add
             wireDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
             wireDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-            wireDesc.depthAttachmentPixelFormat = .depth32Float
+            wireDesc.depthAttachmentPixelFormat = .depth32Float_stencil8
+            wireDesc.stencilAttachmentPixelFormat = .depth32Float_stencil8
             self.wirePipeline = try device.makeRenderPipelineState(descriptor: wireDesc)
 
             let gSkyDesc = MTLRenderPipelineDescriptor()
@@ -1116,7 +1414,8 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
             gSkyDesc.fragmentFunction = lib.makeFunction(name: "gbuffer_sky_fragment")
             gSkyDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
             gSkyDesc.colorAttachments[1].pixelFormat = .rgba32Float
-            gSkyDesc.depthAttachmentPixelFormat = .depth32Float
+            gSkyDesc.depthAttachmentPixelFormat = .depth32Float_stencil8
+            gSkyDesc.stencilAttachmentPixelFormat = .depth32Float_stencil8
             self.gbufferSkyPipeline = try device.makeRenderPipelineState(descriptor: gSkyDesc)
 
             let gMeshDesc = MTLRenderPipelineDescriptor()
@@ -1124,7 +1423,8 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
             gMeshDesc.fragmentFunction = lib.makeFunction(name: "gbuffer_mesh_fragment")
             gMeshDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
             gMeshDesc.colorAttachments[1].pixelFormat = .rgba32Float
-            gMeshDesc.depthAttachmentPixelFormat = .depth32Float
+            gMeshDesc.depthAttachmentPixelFormat = .depth32Float_stencil8
+            gMeshDesc.stencilAttachmentPixelFormat = .depth32Float_stencil8
             self.gbufferMeshPipeline = try device.makeRenderPipelineState(descriptor: gMeshDesc)
 
             let orbDesc = MTLRenderPipelineDescriptor()
@@ -1135,7 +1435,8 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
             orbDesc.colorAttachments[0].rgbBlendOperation = .add
             orbDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
             orbDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-            orbDesc.depthAttachmentPixelFormat = .depth32Float
+            orbDesc.depthAttachmentPixelFormat = .depth32Float_stencil8
+            orbDesc.stencilAttachmentPixelFormat = .depth32Float_stencil8
             self.orbPipeline = try device.makeRenderPipelineState(descriptor: orbDesc)
 
             let panoDesc = MTLRenderPipelineDescriptor()
@@ -1146,7 +1447,8 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
             panoDesc.colorAttachments[0].rgbBlendOperation = .add
             panoDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
             panoDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-            panoDesc.depthAttachmentPixelFormat = .depth32Float
+            panoDesc.depthAttachmentPixelFormat = .depth32Float_stencil8
+            panoDesc.stencilAttachmentPixelFormat = .depth32Float_stencil8
             self.streetPanoPipeline = try device.makeRenderPipelineState(descriptor: panoDesc)
 
             let photoDesc = MTLRenderPipelineDescriptor()
@@ -1157,7 +1459,8 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
             photoDesc.colorAttachments[0].rgbBlendOperation = .add
             photoDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
             photoDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-            photoDesc.depthAttachmentPixelFormat = .depth32Float
+            photoDesc.depthAttachmentPixelFormat = .depth32Float_stencil8
+            photoDesc.stencilAttachmentPixelFormat = .depth32Float_stencil8
             self.photoOverlayPipeline = try device.makeRenderPipelineState(descriptor: photoDesc)
 
             let splatDesc = MTLRenderPipelineDescriptor()
@@ -1168,7 +1471,8 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
             splatDesc.colorAttachments[0].rgbBlendOperation = .add
             splatDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
             splatDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-            splatDesc.depthAttachmentPixelFormat = .depth32Float
+            splatDesc.depthAttachmentPixelFormat = .depth32Float_stencil8
+            splatDesc.stencilAttachmentPixelFormat = .depth32Float_stencil8
             self.splatCompositePipeline = try device.makeRenderPipelineState(descriptor: splatDesc)
 
             let mDepthDesc = MTLRenderPipelineDescriptor()
@@ -1182,8 +1486,17 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
             projMeshDesc.vertexFunction = lib.makeFunction(name: "mesh_vertex")
             projMeshDesc.fragmentFunction = lib.makeFunction(name: "mesh_projective_fragment")
             projMeshDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
-            projMeshDesc.depthAttachmentPixelFormat = .depth32Float
+            projMeshDesc.depthAttachmentPixelFormat = .depth32Float_stencil8
+            projMeshDesc.stencilAttachmentPixelFormat = .depth32Float_stencil8
             self.projectiveMeshPipeline = try device.makeRenderPipelineState(descriptor: projMeshDesc)
+
+            let fusedDesc = MTLRenderPipelineDescriptor()
+            fusedDesc.vertexFunction = lib.makeFunction(name: "fused_street_vertex")
+            fusedDesc.fragmentFunction = lib.makeFunction(name: "fused_street_fragment")
+            fusedDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
+            fusedDesc.depthAttachmentPixelFormat = .depth32Float_stencil8
+            fusedDesc.stencilAttachmentPixelFormat = .depth32Float_stencil8
+            self.fusedStreetPipeline = try device.makeRenderPipelineState(descriptor: fusedDesc)
 
             let cubeBakeDesc = MTLRenderPipelineDescriptor()
             cubeBakeDesc.vertexFunction = lib.makeFunction(name: "sky_vertex")
@@ -1206,6 +1519,13 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
             rdMcp4Desc.colorAttachments[0].writeMask = [.green]
             rdMcp4Desc.depthAttachmentPixelFormat = .depth32Float
             self.radialDepthMcp4Pipeline = try device.makeRenderPipelineState(descriptor: rdMcp4Desc)
+
+            let rdMcp4SDesc = MTLRenderPipelineDescriptor()
+            rdMcp4SDesc.vertexFunction = lib.makeFunction(name: "radial_depth_vertex")
+            rdMcp4SDesc.fragmentFunction = lib.makeFunction(name: "radial_depth_mcp4_single_fragment")
+            rdMcp4SDesc.colorAttachments[0].pixelFormat = .r32Float
+            rdMcp4SDesc.depthAttachmentPixelFormat = .depth32Float
+            self.radialDepthMcp4SinglePipeline = try device.makeRenderPipelineState(descriptor: rdMcp4SDesc)
         } catch {
             NSLog("FlyoverMetalRenderer shader compile failed: \(error)")
             return nil
@@ -1224,6 +1544,39 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
         meshD.isDepthWriteEnabled = true
         guard let md = device.makeDepthStencilState(descriptor: meshD) else { return nil }
         self.meshDepthState = md
+
+        // Marks stencil = 1 on every surviving C3M z20 surface (carved tree curtains leave stencil = 0!)
+        let markSt = MTLStencilDescriptor()
+        markSt.stencilCompareFunction = .always
+        markSt.stencilFailureOperation = .keep
+        markSt.depthFailureOperation = .keep
+        markSt.depthStencilPassOperation = .replace
+        markSt.readMask = 0xFF
+        markSt.writeMask = 0xFF
+        let c3mMarkD = MTLDepthStencilDescriptor()
+        c3mMarkD.depthCompareFunction = .less
+        c3mMarkD.isDepthWriteEnabled = true
+        c3mMarkD.frontFaceStencil = markSt
+        c3mMarkD.backFaceStencil = markSt
+        guard let cmd = device.makeDepthStencilState(descriptor: c3mMarkD) else { return nil }
+        self.c3mMarkStencilDepthState = cmd
+
+        // Renders watertight TSDF fused street geometry ONLY where C3M was carved or absent (stencil == 0)
+        // so half-cars stuck in traffic or road barriers NEVER poke through spotless z20 asphalt!
+        let fillSt = MTLStencilDescriptor()
+        fillSt.stencilCompareFunction = .equal
+        fillSt.stencilFailureOperation = .keep
+        fillSt.depthFailureOperation = .keep
+        fillSt.depthStencilPassOperation = .keep
+        fillSt.readMask = 0xFF
+        fillSt.writeMask = 0x00
+        let fusedFillD = MTLDepthStencilDescriptor()
+        fusedFillD.depthCompareFunction = .less
+        fusedFillD.isDepthWriteEnabled = true
+        fusedFillD.frontFaceStencil = fillSt
+        fusedFillD.backFaceStencil = fillSt
+        guard let ffd = device.makeDepthStencilState(descriptor: fusedFillD) else { return nil }
+        self.fusedFillStencilDepthState = ffd
 
         let wireD = MTLDepthStencilDescriptor()
         wireD.depthCompareFunction = .lessEqual
@@ -1290,6 +1643,19 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
             }
         }
         self.fallbackDepthCube = fbDCube
+
+        let fbSingleDesc = MTLTextureDescriptor.textureCubeDescriptor(pixelFormat: .r32Float, size: 2, mipmapped: false)
+        fbSingleDesc.usage = .shaderRead
+        guard let fbSCube = device.makeTexture(descriptor: fbSingleDesc) else { return nil }
+        let zeroF = [Float](repeating: 0.0, count: 4)
+        for sl in 0..<6 {
+            zeroF.withUnsafeBytes { ptr in
+                if let base = ptr.baseAddress {
+                    fbSCube.replace(region: MTLRegionMake2D(0, 0, 2, 2), mipmapLevel: 0, slice: sl, withBytes: base, bytesPerRow: 8, bytesPerImage: 16)
+                }
+            }
+        }
+        self.fallbackSingleDepthCube = fbSCube
 
         super.init()
     }
@@ -1380,10 +1746,86 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
 
     func clearStreetMeshStops() {
         streetMeshStops.removeAll()
+        fusedStreetMesh = nil
     }
 
     func loadedStreetMeshLod(for imdataId: UInt64) -> UInt32? {
         streetMeshStops[imdataId]?.lod
+    }
+
+    var loadedStreetMeshIds: Set<UInt64> {
+        Set(streetMeshStops.keys)
+    }
+
+    func currentTsdfStopInputs() -> [FfiTsdfStopInput] {
+        streetMeshStops.values.map { s in
+            FfiTsdfStopInput(
+                eyeEnu: FfiEnuPoint(east: s.eyeEnu.x, north: s.eyeEnu.y, up: s.eyeEnu.z),
+                positionsEnuBytes: s.rawPositionsBytes,
+                indicesBytes: s.rawIndicesBytes
+            )
+        }
+    }
+
+    func uploadFusedStreetMesh(_ fused: FfiFusedStreetMesh) {
+        guard fused.vertexCount > 0, fused.triangleCount > 0,
+              let pBuf = makeBuffer(from: fused.positionsEnuBytes),
+              let nBuf = makeBuffer(from: fused.normalsEnuBytes),
+              let iBuf = makeBuffer(from: fused.indicesBytes) else {
+            fusedStreetMesh = nil
+            return
+        }
+        fusedStreetMesh = GPUFusedStreetMesh(
+            posBuffer: pBuf,
+            normBuffer: nBuf,
+            indexBuffer: iBuf,
+            indexCount: Int(fused.triangleCount) * 3,
+            triangleCount: Int(fused.triangleCount)
+        )
+        rebakeAllC3mShadowCubes()
+    }
+
+    private static func sampleNeutralLinearMean(rgba: Data, width: Int, height: Int, yFracLo: Double, yFracHi: Double) -> SIMD3<Float>? {
+        guard width > 0, height > 0, rgba.count >= width * height * 4 else { return nil }
+        let y0 = max(0, Int(Double(height) * yFracLo))
+        let y1 = min(height, Int(Double(height) * yFracHi))
+        let step = max(4, min(width, height) / 48)
+        var sum = SIMD3<Double>.zero
+        var count = 0
+        rgba.withUnsafeBytes { raw in
+            guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            for y in stride(from: y0, to: y1, by: step) {
+                for x in stride(from: 0, to: width, by: step) {
+                    let off = (y * width + x) * 4
+                    let r = Double(ptr[off]) / 255.0
+                    let g = Double(ptr[off + 1]) / 255.0
+                    let b = Double(ptr[off + 2]) / 255.0
+                    let lum = 0.299 * r + 0.587 * g + 0.114 * b
+                    // Skip pitch black, blown-out sky, & pure green foliage/grass
+                    if lum < 0.12 || lum > 0.84 { continue }
+                    if g > r + 0.05 && g > b + 0.06 { continue }
+                    sum += SIMD3<Double>(pow(r, 2.2), pow(g, 2.2), pow(b, 2.2))
+                    count += 1
+                }
+            }
+        }
+        guard count >= 12 else { return nil }
+        let inv = 1.0 / Double(count)
+        return SIMD3<Float>(Float(sum.x * inv), Float(sum.y * inv), Float(sum.z * inv))
+    }
+
+    private func computeAerialToneGain(for stops: [(stop: GPUStreetMeshStop, dist: Float)]) -> SIMD4<Float> {
+        guard !stops.isEmpty else { return SIMD4<Float>(1, 1, 1, 1) }
+        var sMean = SIMD3<Float>.zero
+        for item in stops {
+            sMean += item.stop.meanFacadeLinRgb
+        }
+        sMean /= Float(stops.count)
+        let aMean = simd_max(aerialMeanLinRgb, SIMD3<Float>(repeating: 0.06))
+        func gain(_ s: Float, _ a: Float) -> Float {
+            max(0.78, min(1.30, pow(max(s, 0.06) / a, 0.50)))
+        }
+        return SIMD4<Float>(gain(sMean.x, aMean.x), gain(sMean.y, aMean.y), gain(sMean.z, aMean.z), 1.0)
     }
 
     private func ensureCubeBakeDepthTex(size: Int) -> MTLTexture? {
@@ -1399,24 +1841,77 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
         return cubeBakeDepthTex
     }
 
+    private func bakeMcp4SingleCube(
+        cmdBuf: MTLCommandBuffer,
+        mcp4Cube: MTLTexture,
+        eyeEnu: SIMD3<Float>,
+        mcp4Pos: MTLBuffer,
+        mcp4Idx: MTLBuffer,
+        mcp4IndexCount: Int
+    ) {
+        let size = mcp4Cube.width
+        guard let zTex = ensureCubeBakeDepthTex(size: size) else { return }
+        let proj = perspectiveMetal(fovYRad: .pi * 0.5, aspect: 1.0, near: 0.6, far: 300.0)
+        for slice in 0..<6 {
+            let b = Self.cubeFaceBases[slice]
+            let view = viewMatrix(eye: eyeEnu, right: b.right, up: b.up, forward: b.fwd)
+            let vp = proj * view
+            let pass = MTLRenderPassDescriptor()
+            pass.colorAttachments[0].texture = mcp4Cube
+            pass.colorAttachments[0].slice = slice
+            pass.colorAttachments[0].loadAction = .clear
+            pass.colorAttachments[0].storeAction = .store
+            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 1.0)
+            pass.depthAttachment.texture = zTex
+            pass.depthAttachment.loadAction = .clear
+            pass.depthAttachment.storeAction = .dontCare
+            pass.depthAttachment.clearDepth = 1.0
+            if let enc = cmdBuf.makeRenderCommandEncoder(descriptor: pass) {
+                enc.setRenderPipelineState(radialDepthMcp4SinglePipeline)
+                enc.setDepthStencilState(meshDepthState)
+                enc.setCullMode(.none)
+                var du = RadialDepthUniforms.plain(viewProj: vp, eye: eyeEnu, minR: 0.8)
+                enc.setVertexBuffer(mcp4Pos, offset: 0, index: 0)
+                enc.setVertexBytes(&du, length: MemoryLayout<RadialDepthUniforms>.stride, index: 1)
+                enc.setFragmentBytes(&du, length: MemoryLayout<RadialDepthUniforms>.stride, index: 0)
+                enc.drawIndexedPrimitives(
+                    type: .triangle,
+                    indexCount: mcp4IndexCount,
+                    indexType: .uint32,
+                    indexBuffer: mcp4Idx,
+                    indexBufferOffset: 0
+                )
+                enc.endEncoding()
+            }
+        }
+    }
+
     private func bakeDualDepthCube(
         cmdBuf: MTLCommandBuffer,
         depthCube: MTLTexture,
         eyeEnu: SIMD3<Float>,
         mcp4Pos: MTLBuffer,
         mcp4Idx: MTLBuffer,
-        mcp4IndexCount: Int
+        mcp4IndexCount: Int,
+        carveStops: [GPUStreetMeshStop]
     ) {
         let size = depthCube.width
         guard let zTex = ensureCubeBakeDepthTex(size: size) else { return }
         let proj = perspectiveMetal(fovYRad: .pi * 0.5, aspect: 1.0, near: 0.6, far: 300.0)
+
+        var cEyes = [SIMD4<Float>](repeating: .zero, count: 8)
+        let nCarve = min(8, carveStops.count)
+        for i in 0..<nCarve {
+            let e = carveStops[i].eyeEnu
+            cEyes[i] = SIMD4<Float>(e.x, e.y, e.z, 1.0)
+        }
 
         for slice in 0..<6 {
             let b = Self.cubeFaceBases[slice]
             let view = viewMatrix(eye: eyeEnu, right: b.right, up: b.up, forward: b.fwd)
             let vp = proj * view
 
-            // Pass 1: Bake C3M Flyover radial occlusion distance into .r (skip <2.2m noisy lens blobs!)
+            // Pass 1: Bake carved C3M + Fused TSDF radial occlusion distance into .r
             let c3mPass = MTLRenderPassDescriptor()
             c3mPass.colorAttachments[0].texture = depthCube
             c3mPass.colorAttachments[0].slice = slice
@@ -1432,9 +1927,20 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
                 enc.setRenderPipelineState(radialDepthC3mPipeline)
                 enc.setDepthStencilState(meshDepthState)
                 enc.setCullMode(.none)
-                var du = RadialDepthUniforms(viewProj: vp, eyeAndMinR: SIMD4<Float>(eyeEnu.x, eyeEnu.y, eyeEnu.z, 2.2))
+                var du = RadialDepthUniforms(
+                    viewProj: vp,
+                    eyeAndMinR: SIMD4<Float>(eyeEnu.x, eyeEnu.y, eyeEnu.z, 2.2),
+                    carveMeta: SIMD4<Float>(Float(nCarve), nCarve >= 2 ? 1.0 : 0.0, eyeEnu.z, 0.0),
+                    carveEye0: cEyes[0], carveEye1: cEyes[1], carveEye2: cEyes[2], carveEye3: cEyes[3],
+                    carveEye4: cEyes[4], carveEye5: cEyes[5], carveEye6: cEyes[6], carveEye7: cEyes[7]
+                )
                 enc.setVertexBytes(&du, length: MemoryLayout<RadialDepthUniforms>.stride, index: 1)
                 enc.setFragmentBytes(&du, length: MemoryLayout<RadialDepthUniforms>.stride, index: 0)
+                for i in 0..<8 {
+                    let mTex = (i < nCarve) ? carveStops[i].mcp4Cube : fallbackSingleDepthCube
+                    enc.setFragmentTexture(mTex, index: i)
+                }
+                enc.setFragmentSamplerState(nearestSampler, index: 0)
                 for tile in gpuTiles {
                     for sub in tile.submeshes {
                         enc.setVertexBuffer(sub.posBuffer, offset: 0, index: 0)
@@ -1465,7 +1971,7 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
                 enc.setRenderPipelineState(radialDepthMcp4Pipeline)
                 enc.setDepthStencilState(meshDepthState)
                 enc.setCullMode(.none)
-                var du = RadialDepthUniforms(viewProj: vp, eyeAndMinR: SIMD4<Float>(eyeEnu.x, eyeEnu.y, eyeEnu.z, 0.8))
+                var du = RadialDepthUniforms.plain(viewProj: vp, eye: eyeEnu, minR: 0.8)
                 enc.setVertexBuffer(mcp4Pos, offset: 0, index: 0)
                 enc.setVertexBytes(&du, length: MemoryLayout<RadialDepthUniforms>.stride, index: 1)
                 enc.setFragmentBytes(&du, length: MemoryLayout<RadialDepthUniforms>.stride, index: 0)
@@ -1481,17 +1987,22 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
         }
     }
 
-    private func rebakeAllC3mShadowCubes() {
+    func rebakeAllC3mShadowCubes() {
         guard !streetMeshStops.isEmpty, !gpuTiles.isEmpty,
               let cmdBuf = commandQueue.makeCommandBuffer() else { return }
-        for s in streetMeshStops.values {
+        let allStops = Array(streetMeshStops.values)
+        for s in allStops {
+            let nearby = allStops
+                .sorted { length_squared($0.eyeEnu - s.eyeEnu) < length_squared($1.eyeEnu - s.eyeEnu) }
+                .prefix(8)
             bakeDualDepthCube(
                 cmdBuf: cmdBuf,
                 depthCube: s.depthCube,
                 eyeEnu: s.eyeEnu,
                 mcp4Pos: s.posBuffer,
                 mcp4Idx: s.indexBuffer,
-                mcp4IndexCount: s.indexCount
+                mcp4IndexCount: s.indexCount,
+                carveStops: Array(nearby)
             )
         }
         cmdBuf.commit()
@@ -1604,10 +2115,17 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
 
         // Upload the 6 raw (or Vision pedestrian-masked) HEIC faces briefly so GPU can bake a seamless 4K cubemap (< 2 ms!)
         var tempFaces = [MTLTexture?](repeating: nil, count: 6)
+        var facadeMeanAcc = SIMD3<Float>.zero
+        var facadeMeanCnt = 0
         for f in mesh.faces where Int(f.face) < 6 {
             let bytes = maskedFaces?[f.face] ?? f.rgbaBytes
             tempFaces[Int(f.face)] = makeTexture(rgba: bytes, width: Int(f.width), height: Int(f.height))
+            if f.face < 4, let m = Self.sampleNeutralLinearMean(rgba: f.rgbaBytes, width: Int(f.width), height: Int(f.height), yFracLo: 0.25, yFracHi: 0.65) {
+                facadeMeanAcc += m
+                facadeMeanCnt += 1
+            }
         }
+        let meanFacadeLin = facadeMeanCnt > 0 ? (facadeMeanAcc / Float(facadeMeanCnt)) : SIMD3<Float>(0.28, 0.28, 0.28)
         let eyeEnu = SIMD3<Float>(mesh.eyeEnu.east, mesh.eyeEnu.north, mesh.eyeEnu.up)
         let pano = ActiveStreetPano(stop: stop, eyeEnu: eyeEnu, altWgs84M: mesh.altWgs84M, textures: tempFaces)
 
@@ -1620,8 +2138,13 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
         dDesc.usage = [.renderTarget, .shaderRead]
         dDesc.storageMode = .private
 
+        let mDesc = MTLTextureDescriptor.textureCubeDescriptor(pixelFormat: .r32Float, size: 256, mipmapped: false)
+        mDesc.usage = [.renderTarget, .shaderRead]
+        mDesc.storageMode = .private
+
         guard let colorCube = device.makeTexture(descriptor: cDesc),
               let depthCube = device.makeTexture(descriptor: dDesc),
+              let mcp4Cube = device.makeTexture(descriptor: mDesc),
               let cmdBuf = commandQueue.makeCommandBuffer() else {
             return
         }
@@ -1657,15 +2180,29 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
             blit.endEncoding()
         }
 
-        // 2. Bake 256x256x6 Dual-Depth Cube (.r = C3M shadow occlusion, .g = MCP4 real-world depth)
+        // 2a. Bake read-only 256x256x6 MCP4 radial depth cube (used by multi-stop C3M shadow carving!)
         let idxCount = Int(mesh.triangleCount) * 3
+        bakeMcp4SingleCube(
+            cmdBuf: cmdBuf,
+            mcp4Cube: mcp4Cube,
+            eyeEnu: eyeEnu,
+            mcp4Pos: posBuf,
+            mcp4Idx: idxBuf,
+            mcp4IndexCount: idxCount
+        )
+
+        // 2b. Bake 512x512x6 Dual-Depth Cube (.r = carved C3M+TSDF shadow occlusion, .g = MCP4 real-world depth)
+        let nearbyExisting = streetMeshStops.values
+            .sorted { length_squared($0.eyeEnu - eyeEnu) < length_squared($1.eyeEnu - eyeEnu) }
+            .prefix(8)
         bakeDualDepthCube(
             cmdBuf: cmdBuf,
             depthCube: depthCube,
             eyeEnu: eyeEnu,
             mcp4Pos: posBuf,
             mcp4Idx: idxBuf,
-            mcp4IndexCount: idxCount
+            mcp4IndexCount: idxCount,
+            carveStops: Array(nearbyExisting)
         )
         cmdBuf.commit()
 
@@ -1676,9 +2213,13 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
             lod: lod,
             colorCube: colorCube,
             depthCube: depthCube,
+            mcp4Cube: mcp4Cube,
             posBuffer: posBuf,
             indexBuffer: idxBuf,
-            indexCount: idxCount
+            indexCount: idxCount,
+            rawPositionsBytes: mesh.positionsEnuBytes,
+            rawIndicesBytes: mesh.indicesBytes,
+            meanFacadeLinRgb: meanFacadeLin
         )
         streetMeshStops[stop.imdataId] = gpuStop
 
@@ -1811,6 +2352,8 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
 
         let mipCmdBuf = commandQueue.makeCommandBuffer()
         let blit = mipCmdBuf?.makeBlitCommandEncoder()
+        var aerialMeanAcc = SIMD3<Float>.zero
+        var aerialMeanCnt = 0
 
         for tile in tiles {
             var texMap: [UInt32: MTLTexture] = [:]
@@ -1818,6 +2361,10 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
                 let w = Int(atlas.width)
                 let h = Int(atlas.height)
                 guard w > 0, h > 0, atlas.rgbaBytes.count >= w * h * 4 else { continue }
+                if aerialMeanCnt < 24, let m = Self.sampleNeutralLinearMean(rgba: atlas.rgbaBytes, width: w, height: h, yFracLo: 0.0, yFracHi: 1.0) {
+                    aerialMeanAcc += m
+                    aerialMeanCnt += 1
+                }
                 let desc = MTLTextureDescriptor.texture2DDescriptor(
                     pixelFormat: .rgba8Unorm, width: w, height: h, mipmapped: true
                 )
@@ -1864,6 +2411,9 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
 
         blit?.endEncoding()
         mipCmdBuf?.commit()
+        if aerialMeanCnt > 0 {
+            self.aerialMeanLinRgb = aerialMeanAcc / Float(aerialMeanCnt)
+        }
         self.gpuTiles = uploaded
         rebakeAllC3mShadowCubes()
     }
@@ -2081,6 +2631,7 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
             }
         }
 
+        var cachedSpu: StreetProjUniforms?
         if useProjective4K {
             encoder.setRenderPipelineState(projectiveMeshPipeline)
             var eyes = [SIMD4<Float>](repeating: .zero, count: 8)
@@ -2089,8 +2640,11 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
                 let prox = 1.0 / (1.0 + 0.004 * item.dist * item.dist)
                 eyes[i] = SIMD4<Float>(e.x, e.y, e.z, prox)
             }
+            let carveEnable: Float = (activeProjStops.count >= 2 && projBlend > 0.15) ? 1.0 : 0.0
+            let toneGain = computeAerialToneGain(for: activeProjStops)
             var spu = StreetProjUniforms(
-                meta: SIMD4<Float>(projBlend, Float(activeProjStops.count), groundBlend, 0),
+                meta: SIMD4<Float>(projBlend, Float(activeProjStops.count), groundBlend, carveEnable),
+                aerialTone: toneGain,
                 stopEye0: eyes[0],
                 stopEye1: eyes[1],
                 stopEye2: eyes[2],
@@ -2100,6 +2654,7 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
                 stopEye6: eyes[6],
                 stopEye7: eyes[7]
             )
+            cachedSpu = spu
             encoder.setFragmentBytes(&spu, length: MemoryLayout<StreetProjUniforms>.stride, index: 1)
             for i in 0..<8 {
                 let cCube = (i < activeProjStops.count) ? activeProjStops[i].stop.colorCube : fallbackColorCube
@@ -2111,7 +2666,12 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
         } else {
             encoder.setRenderPipelineState(gbuffer ? gbufferMeshPipeline : meshPipeline)
         }
-        encoder.setDepthStencilState(meshDepthState)
+        if useProjective4K {
+            encoder.setDepthStencilState(c3mMarkStencilDepthState)
+            encoder.setStencilReferenceValue(1)
+        } else {
+            encoder.setDepthStencilState(meshDepthState)
+        }
         encoder.setCullMode(.none)
         encoder.setTriangleFillMode(.fill)
         encoder.setFragmentSamplerState(sampler, index: 0)
@@ -2137,6 +2697,38 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
                     indexBufferOffset: 0
                 )
             }
+        }
+
+        // 2.2. Stencil-masked Watertight Sparse-TSDF Fused Street Mesh pass (stencil == 0):
+        //      Fills ONLY carved under-tree cavities & gaps where C3M was absent — NEVER pokes
+        //      half-cars or floating traffic scraps through intact z20 asphalt roads!
+        let altAboveStreet = activeProjStops.first.map { pose.eye.z - $0.stop.eyeEnu.z } ?? 100.0
+        if useProjective4K, altAboveStreet < 26.0, var spu = cachedSpu, let fused = fusedStreetMesh, fused.indexCount > 0 {
+            encoder.setRenderPipelineState(fusedStreetPipeline)
+            encoder.setDepthStencilState(fusedFillStencilDepthState)
+            encoder.setStencilReferenceValue(0)
+            encoder.setDepthBias(2.0, slopeScale: 2.0, clamp: 0.002)
+            encoder.setVertexBuffer(fused.posBuffer, offset: 0, index: 0)
+            encoder.setVertexBuffer(fused.normBuffer, offset: 0, index: 1)
+            encoder.setVertexBytes(&u, length: MemoryLayout<SceneUniforms>.stride, index: 2)
+            encoder.setFragmentBytes(&u, length: MemoryLayout<SceneUniforms>.stride, index: 0)
+            encoder.setFragmentBytes(&spu, length: MemoryLayout<StreetProjUniforms>.stride, index: 1)
+            for i in 0..<8 {
+                let cCube = (i < activeProjStops.count) ? activeProjStops[i].stop.colorCube : fallbackColorCube
+                let dCube = (i < activeProjStops.count) ? activeProjStops[i].stop.depthCube : fallbackDepthCube
+                encoder.setFragmentTexture(cCube, index: 1 + i)
+                encoder.setFragmentTexture(dCube, index: 9 + i)
+            }
+            encoder.setFragmentSamplerState(sampler, index: 0)
+            encoder.setFragmentSamplerState(nearestSampler, index: 1)
+            encoder.drawIndexedPrimitives(
+                type: .triangle,
+                indexCount: fused.indexCount,
+                indexType: .uint32,
+                indexBuffer: fused.indexBuffer,
+                indexBufferOffset: 0
+            )
+            encoder.setDepthBias(0, slopeScale: 0, clamp: 0)
         }
 
         if gbuffer { return }
@@ -2367,7 +2959,7 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
         colorDesc.storageMode = .managed
 
         let depthDesc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .depth32Float, width: width, height: height, mipmapped: false
+            pixelFormat: .depth32Float_stencil8, width: width, height: height, mipmapped: false
         )
         depthDesc.usage = .renderTarget
         depthDesc.storageMode = .private
@@ -2387,6 +2979,10 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
         pass.depthAttachment.loadAction = .clear
         pass.depthAttachment.storeAction = .dontCare
         pass.depthAttachment.clearDepth = 1.0
+        pass.stencilAttachment.texture = depthTex
+        pass.stencilAttachment.loadAction = .clear
+        pass.stencilAttachment.storeAction = .dontCare
+        pass.stencilAttachment.clearStencil = 0
 
         guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: pass) else { return nil }
         let aspect = Float(width) / max(Float(height), 1.0)
@@ -2442,7 +3038,7 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
         xyzDesc.storageMode = .managed
 
         let depthDesc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .depth32Float, width: width, height: height, mipmapped: false
+            pixelFormat: .depth32Float_stencil8, width: width, height: height, mipmapped: false
         )
         depthDesc.usage = .renderTarget
         depthDesc.storageMode = .private
@@ -2469,6 +3065,10 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
         pass.depthAttachment.loadAction = .clear
         pass.depthAttachment.storeAction = .dontCare
         pass.depthAttachment.clearDepth = 1.0
+        pass.stencilAttachment.texture = depthTex
+        pass.stencilAttachment.loadAction = .clear
+        pass.stencilAttachment.storeAction = .dontCare
+        pass.stencilAttachment.clearStencil = 0
 
         guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: pass) else { return nil }
         encodeScene(
@@ -2557,7 +3157,7 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
         colorDesc.storageMode = .managed
 
         let depthDesc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .depth32Float, width: width, height: height, mipmapped: false
+            pixelFormat: .depth32Float_stencil8, width: width, height: height, mipmapped: false
         )
         depthDesc.usage = .renderTarget
         depthDesc.storageMode = .private
@@ -2577,6 +3177,10 @@ final class FlyoverMetalRenderer: NSObject, MTKViewDelegate {
         pass.depthAttachment.loadAction = .clear
         pass.depthAttachment.storeAction = .dontCare
         pass.depthAttachment.clearDepth = 1.0
+        pass.stencilAttachment.texture = depthTex
+        pass.stencilAttachment.loadAction = .clear
+        pass.stencilAttachment.storeAction = .dontCare
+        pass.stencilAttachment.clearStencil = 0
 
         let pose = poseOverride ?? currentEffectiveCameraPose()
         if includeOverlays, showGaussianSplat, splatBlendAlpha > 0.01, let gs = splatEngine, gs.gaussianCount > 0 {
@@ -3046,7 +3650,8 @@ struct FlyoverMetalViewport: NSViewRepresentable {
         }
         let view = FlyoverMTKView(frame: .zero, device: device)
         view.colorPixelFormat = .bgra8Unorm
-        view.depthStencilPixelFormat = .depth32Float
+        view.depthStencilPixelFormat = .depth32Float_stencil8
+        view.clearStencil = 0
         view.clearColor = MTLClearColor(red: 0.08, green: 0.12, blue: 0.20, alpha: 1.0)
         view.preferredFramesPerSecond = 120
         view.enableSetNeedsDisplay = false

@@ -1,8 +1,8 @@
 //! UniFFI 0.32 bindings exposing `hover-core` to the SwiftUI/Metal macOS app.
 
 use hover_core::{
-    flyover, globe, holidays, munin, pnp, satellite, solar, weather_endpoint, weather_forecast,
-    weather_scale, weather_store, weather_tile,
+    flyover, globe, holidays, munin, pnp, satellite, solar, tsdf_fusion, weather_endpoint,
+    weather_forecast, weather_scale, weather_store, weather_tile,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -1608,6 +1608,23 @@ impl FfiLiveFlyoverClient {
             .map_err(|message| HoverFfiError::Runtime { message })
     }
 
+    pub fn discover_multilod_tiles_around(
+        &self,
+        lat: f64,
+        lon: f64,
+        max_z: u32,
+        outer_radius_tiles: u32,
+        core_radius_m: f64,
+    ) -> Result<FfiFlyoverDiscovery, HoverFfiError> {
+        self.inner
+            .discover_multilod_tiles_around(lat, lon, max_z, outer_radius_tiles, core_radius_m)
+            .map(|(region, tiles)| FfiFlyoverDiscovery {
+                region: region.map(Into::into),
+                tiles: tiles.into_iter().map(Into::into).collect(),
+            })
+            .map_err(|message| HoverFfiError::Runtime { message })
+    }
+
     pub fn fetch_tiles_batch(
         &self,
         keys: Vec<FfiFlyoverTileKey>,
@@ -1908,4 +1925,76 @@ pub fn flyover_match_and_solve_pnp(
         reproj_rmse_px: solved.reproj_rmse_px,
         inlier_indices: solved.inlier_indices.into_iter().map(|i| i as u32).collect(),
     })
+}
+
+// ---------------------------------------------------------------------------
+// Sparse Volumetric TSDF Street Mesh Fusion (Multi-Stop MCP4 + Free-Space Carving)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiTsdfStopInput {
+    pub eye_enu: FfiEnuPoint,
+    /// Packed little-endian `f32` triples `[e, n, u]` in anchor ENU meters.
+    pub positions_enu_bytes: Vec<u8>,
+    /// Packed little-endian `u32` triangle indices `[i0, i1, i2]`.
+    pub indices_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiFusedStreetMesh {
+    /// Packed little-endian `f32` triples `[e, n, u]` in anchor ENU meters.
+    pub positions_enu_bytes: Vec<u8>,
+    /// Packed little-endian `f32` unit outward normals `[nx, ny, nz]`.
+    pub normals_enu_bytes: Vec<u8>,
+    /// Packed little-endian `u32` triangle indices `[i0, i1, i2]`.
+    pub indices_bytes: Vec<u8>,
+    pub vertex_count: u32,
+    pub triangle_count: u32,
+    pub active_bricks: u32,
+}
+
+fn le_bytes_to_f32_vec(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+fn le_bytes_to_u32_vec(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+#[uniffi::export]
+pub fn fuse_street_stops_tsdf(
+    stops: Vec<FfiTsdfStopInput>,
+    voxel_size: f32,
+    max_range_m: f32,
+) -> FfiFusedStreetMesh {
+    let inputs: Vec<tsdf_fusion::TsdfStopInput> = stops
+        .into_iter()
+        .map(|s| tsdf_fusion::TsdfStopInput {
+            eye_enu: [s.eye_enu.east, s.eye_enu.north, s.eye_enu.up],
+            positions_enu: le_bytes_to_f32_vec(&s.positions_enu_bytes),
+            indices: le_bytes_to_u32_vec(&s.indices_bytes),
+        })
+        .collect();
+    let vs = voxel_size.clamp(0.10, 0.45);
+    let cfg = tsdf_fusion::TsdfFusionConfig {
+        voxel_size: vs,
+        trunc_dist: vs * 3.5,
+        max_range_m: max_range_m.clamp(12.0, 55.0),
+        ..Default::default()
+    };
+    let out = tsdf_fusion::fuse_street_stops_tsdf(&inputs, cfg);
+    FfiFusedStreetMesh {
+        positions_enu_bytes: f32_slice_to_le_bytes(&out.positions_enu),
+        normals_enu_bytes: f32_slice_to_le_bytes(&out.normals_enu),
+        indices_bytes: u32_slice_to_le_bytes(&out.indices),
+        vertex_count: out.vertex_count,
+        triangle_count: out.triangle_count,
+        active_bricks: out.active_bricks,
+    }
 }

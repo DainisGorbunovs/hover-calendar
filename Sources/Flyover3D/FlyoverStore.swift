@@ -154,7 +154,8 @@ final class FlyoverStore: ObservableObject {
     @Published var anchorAltWgs84: Double = 55.0
     @Published var locationTitle: String = FlyoverPreset.curated[0].title
 
-    @Published var detailZoom: UInt32 = 17
+    @Published var detailZoom: UInt32 = 20
+    @Published var useMultiLod: Bool = true
     @Published var gridRadius: UInt32 = 1
     @Published var renderMode: FlyoverRenderMode = .photogrammetry
     @Published var heightFilter: FlyoverHeightFilter = .all
@@ -231,6 +232,8 @@ final class FlyoverStore: ObservableObject {
     private var loadTask: Task<Void, Never>?
     private var streetTask: Task<Void, Never>?
     private var streetMeshStreamTask: Task<Void, Never>?
+    private var tsdfFusionTask: Task<Void, Never>?
+    private var lastTsdfStopIds: Set<UInt64> = []
     private var allStreetStops: [StreetCaptureNode] = []
     private var inFlightStreetMeshIds: Set<UInt64> = []
     private var pendingStreetEyeSnapStopId: UInt64?
@@ -291,7 +294,8 @@ final class FlyoverStore: ObservableObject {
         clearGaussianSplat()
         clearStreetMeshState()
         locationTitle = preset.title
-        detailZoom = preset.defaultZoom
+        useMultiLod = preset.defaultZoom >= 17
+        detailZoom = useMultiLod ? 20 : preset.defaultZoom
         gridRadius = preset.defaultRadius
         cameraYawDeg = preset.initialYawDeg
         cameraPitchDeg = preset.initialPitchDeg
@@ -331,6 +335,7 @@ final class FlyoverStore: ObservableObject {
         loadGeneration &+= 1
         let gen = loadGeneration
         let zoom = detailZoom
+        let multiLod = useMultiLod
         let radius = gridRadius
 
         anchorLat = lat
@@ -342,15 +347,23 @@ final class FlyoverStore: ObservableObject {
         allStreetStops = []
         streetNodesRevision &+= 1
         isLoading = true
-        statusText = "Querying C3MM octree for \(title) (z=\(zoom))…"
+        statusText = multiLod
+            ? "Querying Multi-LOD C3MM octree for \(title) (z20 core → z17 skyline)…"
+            : "Querying C3MM octree for \(title) (z=\(zoom))…"
         sceneRevision &+= 1
 
         loadTask = Task { [weak self] in
             do {
                 let discovery = try await Task.detached(priority: .userInitiated) {
-                    try client.discoverTilesAround(
-                        lat: lat, lon: lon, targetZ: zoom, radiusTiles: radius
-                    )
+                    if multiLod {
+                        return try client.discoverMultilodTilesAround(
+                            lat: lat, lon: lon, maxZ: zoom, outerRadiusTiles: radius, coreRadiusM: 65.0
+                        )
+                    } else {
+                        return try client.discoverTilesAround(
+                            lat: lat, lon: lon, targetZ: zoom, radiusTiles: radius
+                        )
+                    }
                 }.value
                 guard let self, !Task.isCancelled, self.loadGeneration == gen else { return }
 
@@ -363,9 +376,10 @@ final class FlyoverStore: ObservableObject {
                     return
                 }
                 let hCount = keys.filter { $0.h > 0 }.count
-                self.statusText = "Streaming \(keys.count) tiles (\(hCount) h>0 skyscrapers)…"
+                let zMaxLoaded = keys.map(\.z).max() ?? zoom
+                self.statusText = "Streaming \(keys.count) tiles (z\(zMaxLoaded) max · \(hCount) h>0)…"
 
-                let firstBatchSize = min(4, keys.count)
+                let firstBatchSize = min(12, keys.count)
                 let firstKeys = Array(keys[0..<firstBatchSize])
                 let (groundAlt, firstAligned) = await Task.detached(priority: .userInitiated) {
                     let probe = client.fetchTilesBatch(
@@ -396,7 +410,7 @@ final class FlyoverStore: ObservableObject {
                 var offset = firstBatchSize
                 while offset < keys.count {
                     if Task.isCancelled || self.loadGeneration != gen { return }
-                    let end = min(offset + 6, keys.count)
+                    let end = min(offset + 16, keys.count)
                     let slice = Array(keys[offset..<end])
                     let batch = await Task.detached(priority: .userInitiated) {
                         client.fetchTilesBatch(
@@ -546,12 +560,36 @@ final class FlyoverStore: ObservableObject {
 
     func clearStreetMeshState() {
         stopStreetMeshStreamer()
+        tsdfFusionTask?.cancel()
+        tsdfFusionTask = nil
+        lastTsdfStopIds.removeAll()
         inFlightStreetMeshIds.removeAll()
         pendingStreetEyeSnapStopId = nil
         streetMeshSurveyDate = nil
         loadedStreetMeshCount = 0
         isStreamingStreetMesh = false
         renderer?.clearStreetMeshStops()
+    }
+
+    private func scheduleTsdfStreetFusionIfNeeded(gen: UInt64) {
+        guard let renderer else { return }
+        let ids = renderer.loadedStreetMeshIds
+        guard ids.count >= 3 else { return }
+        let countDelta = abs(ids.count - lastTsdfStopIds.count)
+        let allDone = inFlightStreetMeshIds.isEmpty
+        if !allDone && countDelta < 3 && !lastTsdfStopIds.isEmpty { return }
+        if allDone && ids == lastTsdfStopIds && renderer.fusedStreetTriangleCount > 0 { return }
+
+        let inputs = renderer.currentTsdfStopInputs()
+        lastTsdfStopIds = ids
+        tsdfFusionTask?.cancel()
+        tsdfFusionTask = Task { [weak self] in
+            let fused = await Task.detached(priority: .utility) {
+                fuseStreetStopsTsdf(stops: inputs, voxelSize: 0.22, maxRangeM: 34.0)
+            }.value
+            guard let self, !Task.isCancelled, self.loadGeneration == gen, let r = self.renderer else { return }
+            r.uploadFusedStreetMesh(fused)
+        }
     }
 
     func startStreetMeshStreamer() {
@@ -681,6 +719,7 @@ final class FlyoverStore: ObservableObject {
                 let curEye = r.currentEffectiveCameraPose().eye
                 r.upsertStreetMeshStop(stop: stop, mesh: mesh, lod: fetchLod, cameraEye: curEye, maskedFaces: masked)
                 self.loadedStreetMeshCount = r.currentStreetMeshStopCount
+                self.scheduleTsdfStreetFusionIfNeeded(gen: gen)
 
                 // Snap eye height to exact MCP4 la_data altitude on initial drop-to-street
                 if self.pendingStreetEyeSnapStopId == stop.imdataId,
@@ -1402,27 +1441,36 @@ final class FlyoverStore: ObservableObject {
     // Headless helpers & Scene Export
     // -----------------------------------------------------------------------
 
-    func loadBlockingForPreview(preset: FlyoverPreset) {
+    func loadBlockingForPreview(preset: FlyoverPreset, useMultiLodZ20: Bool = true) {
         guard let client else { return }
         locationTitle = preset.title
         anchorLat = preset.lat
         anchorLon = preset.lon
-        detailZoom = preset.defaultZoom
+        useMultiLod = useMultiLodZ20 && preset.defaultZoom >= 17
+        detailZoom = useMultiLod ? 20 : preset.defaultZoom
         gridRadius = preset.defaultRadius
         cameraYawDeg = preset.initialYawDeg
         cameraPitchDeg = preset.initialPitchDeg
         cameraDistance = preset.initialDistance
         cameraTargetEnu = SIMD3<Float>(0, 0, preset.initialTargetHeight)
 
-        guard let discovery = try? client.discoverTilesAround(
-            lat: preset.lat, lon: preset.lon, targetZ: preset.defaultZoom, radiusTiles: preset.defaultRadius
-        ), !discovery.tiles.isEmpty else {
+        let discoveryOpt: FfiFlyoverDiscovery?
+        if useMultiLod {
+            discoveryOpt = try? client.discoverMultilodTilesAround(
+                lat: preset.lat, lon: preset.lon, maxZ: 20, outerRadiusTiles: preset.defaultRadius, coreRadiusM: 65.0
+            )
+        } else {
+            discoveryOpt = try? client.discoverTilesAround(
+                lat: preset.lat, lon: preset.lon, targetZ: preset.defaultZoom, radiusTiles: preset.defaultRadius
+            )
+        }
+        guard let discovery = discoveryOpt, !discovery.tiles.isEmpty else {
             return
         }
         activeRegion = discovery.region
         discoveredKeys = discovery.tiles
         let probe = client.fetchTilesBatch(
-            keys: Array(discovery.tiles.prefix(3)),
+            keys: Array(discovery.tiles.prefix(6)),
             anchorLat: preset.lat,
             anchorLon: preset.lon,
             anchorAltM: 0.0

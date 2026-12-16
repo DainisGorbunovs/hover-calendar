@@ -350,26 +350,41 @@ struct FlyoverContentView: View {
                 .background(.ultraThinMaterial, in: Capsule())
                 .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 1))
 
-                // Compact LOD zoom menu
+                // Compact LOD zoom menu (Auto z20 Multi-LOD octree + manual fixed zoom z15..z20)
                 Menu {
-                    ForEach([UInt32(15), 16, 17, 18, 19], id: \.self) { z in
+                    Button {
+                        if !store.useMultiLod || store.detailZoom != 20 {
+                            store.useMultiLod = true
+                            store.detailZoom = 20
+                            store.reloadCurrentLocation()
+                        }
+                    } label: {
+                        if store.useMultiLod {
+                            Label("Auto Multi-LOD (z20 core)", systemImage: "checkmark")
+                        } else {
+                            Text("Auto Multi-LOD (z20 core)")
+                        }
+                    }
+                    Divider()
+                    ForEach([UInt32(15), 16, 17, 18, 19, 20], id: \.self) { z in
                         Button {
-                            if store.detailZoom != z {
+                            if store.useMultiLod || store.detailZoom != z {
+                                store.useMultiLod = false
                                 store.detailZoom = z
                                 store.reloadCurrentLocation()
                             }
                         } label: {
-                            if store.detailZoom == z {
-                                Label("Detail z\(z)", systemImage: "checkmark")
+                            if !store.useMultiLod && store.detailZoom == z {
+                                Label("Fixed z\(z)", systemImage: "checkmark")
                             } else {
-                                Text("Detail z\(z)")
+                                Text("Fixed z\(z)")
                             }
                         }
                     }
                 } label: {
-                    Text("z\(store.detailZoom) ▾")
+                    Text(store.useMultiLod ? "z20+ ▾" : "z\(store.detailZoom) ▾")
                         .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(store.useMultiLod ? .cyan : .white)
                         .lineLimit(1)
                         .fixedSize()
                         .padding(.horizontal, 8)

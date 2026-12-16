@@ -9,6 +9,7 @@ pub mod munin;
 pub mod pnp;
 pub mod satellite;
 pub mod solar;
+pub mod tsdf_fusion;
 pub mod weather_endpoint;
 pub mod weather_forecast;
 pub mod weather_scale;
