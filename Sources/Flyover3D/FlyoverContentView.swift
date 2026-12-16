@@ -268,44 +268,37 @@ struct FlyoverContentView: View {
                 .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 1))
             }
 
-            // Row 2: 3DGS + Street + 4D height slice + compact LOD & Grid pickers
+            // Row 2: Street + optional active 3DGS pill + 4D height slice + compact LOD & Grid pickers
             HStack(spacing: 6) {
-                Button {
-                    if store.splatGaussianCount > 0 && !store.isBakingSplat {
+                if store.isBakingSplat || store.splatGaussianCount > 0 {
+                    Button {
                         store.showSplatPanel.toggle()
-                    } else if !store.isBakingSplat {
-                        store.bakePhotorealistic3DGSBlock(highQuality: false)
-                    } else {
-                        store.showSplatPanel = true
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        if store.isBakingSplat {
-                            ProgressView().controlSize(.small).scaleEffect(0.6)
-                            Text(String(format: "3DGS %.0f%%", store.splatBakeProgress * 100))
-                        } else if store.splatGaussianCount > 0 {
-                            Image(systemName: "sparkles")
-                            Text(String(format: "3DGS · %.1f dB", store.splatPsnrDb))
-                        } else {
-                            Image(systemName: "sparkles")
-                            Text("Bake 3DGS")
+                    } label: {
+                        HStack(spacing: 4) {
+                            if store.isBakingSplat {
+                                ProgressView().controlSize(.small).scaleEffect(0.6)
+                                Text(String(format: "3DGS %.0f%%", store.splatBakeProgress * 100))
+                            } else {
+                                Image(systemName: "sparkles")
+                                Text(String(format: "3DGS · %.1f dB", store.splatPsnrDb))
+                            }
                         }
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .lineLimit(1)
+                        .fixedSize()
+                        .foregroundStyle(store.splatGaussianCount > 0 && store.showGaussianSplat ? .black : Color(red: 0.78, green: 0.62, blue: 1.0))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            store.splatGaussianCount > 0 && store.showGaussianSplat
+                                ? AnyShapeStyle(Color(red: 0.74, green: 0.56, blue: 1.0))
+                                : AnyShapeStyle(.ultraThinMaterial),
+                            in: Capsule()
+                        )
+                        .overlay(Capsule().strokeBorder(Color(red: 0.74, green: 0.56, blue: 1.0).opacity(0.5), lineWidth: 1))
                     }
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .lineLimit(1)
-                    .fixedSize()
-                    .foregroundStyle(store.splatGaussianCount > 0 && store.showGaussianSplat ? .black : Color(red: 0.78, green: 0.62, blue: 1.0))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(
-                        store.splatGaussianCount > 0 && store.showGaussianSplat
-                            ? AnyShapeStyle(Color(red: 0.74, green: 0.56, blue: 1.0))
-                            : AnyShapeStyle(.ultraThinMaterial),
-                        in: Capsule()
-                    )
-                    .overlay(Capsule().strokeBorder(Color(red: 0.74, green: 0.56, blue: 1.0).opacity(0.5), lineWidth: 1))
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
 
                 if !store.streetNodes.isEmpty && store.activeStreetPano == nil {
                     Button {
@@ -560,7 +553,7 @@ struct FlyoverContentView: View {
                 .toggleStyle(.switch)
                 .controlSize(.mini)
 
-                Text("Projects native 2208×1872 Look Around 360° cubemaps directly onto watertight Flyover 3D buildings & roads with dual-depth occlusion (C3M + MCP4), fading cleanly into aerial Flyover at altitude.")
+                Text("Fuses z20 Flyover aerials, TSDF street geometry, and 4K Look Around photography with dynamic bus/car masking, tree carving, and view-dependent ULR blending.")
                     .font(.system(size: 9.5))
                     .foregroundStyle(.white.opacity(0.68))
                     .fixedSize(horizontal: false, vertical: true)
@@ -608,156 +601,164 @@ struct FlyoverContentView: View {
                     }
                     .buttonStyle(.plain)
 
-                    Spacer()
+                    Spacer(minLength: 4)
 
                     if store.loadedStreetMeshCount > 0 {
                         Text("\(store.loadedStreetMeshCount) stops")
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(.green)
                             .lineLimit(1)
+                            .fixedSize()
                     }
                 }
             }
 
             Divider().background(.white.opacity(0.15))
 
-            Text("Optional: Street-Corridor 3D Gaussian Splat (.ply)\nSH0 + MCP4 depth & open-sky supervision (keeps bird's-eye Flyover untouched).")
-                .font(.system(size: 9.5))
-                .foregroundStyle(.white.opacity(0.68))
-                .fixedSize(horizontal: false, vertical: true)
+            DisclosureGroup("Experimental: Offline 3DGS (.ply)") {
+                VStack(alignment: .leading, spacing: 7) {
+                    Text("Bakes dynamic-masked flat surfels with joint C3M + MCP4 open-sky supervision.")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.white.opacity(0.65))
+                        .fixedSize(horizontal: false, vertical: true)
 
-            HStack(spacing: 6) {
-                if store.isBakingSplat {
-                    Button {
-                        store.cancelSplatBake()
-                    } label: {
-                        Label("Cancel", systemImage: "stop.fill")
-                            .font(.system(size: 11, weight: .semibold))
-                            .lineLimit(1)
-                            .fixedSize()
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color.red.opacity(0.85), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                } else {
-                    Button {
-                        store.bakePhotorealistic3DGSBlock(highQuality: false)
-                    } label: {
-                        Label("Bake Fast", systemImage: "bolt.fill")
-                            .font(.system(size: 11, weight: .semibold))
-                            .lineLimit(1)
-                            .fixedSize()
-                            .foregroundStyle(.black)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color(red: 0.74, green: 0.56, blue: 1.0), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
+                    HStack(spacing: 6) {
+                        if store.isBakingSplat {
+                            Button {
+                                store.cancelSplatBake()
+                            } label: {
+                                Label("Cancel", systemImage: "stop.fill")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .lineLimit(1)
+                                    .fixedSize()
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Color.red.opacity(0.85), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            Button {
+                                store.bakePhotorealistic3DGSBlock(highQuality: false)
+                            } label: {
+                                Label("Bake Fast", systemImage: "bolt.fill")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .lineLimit(1)
+                                    .fixedSize()
+                                    .foregroundStyle(.black)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Color(red: 0.74, green: 0.56, blue: 1.0), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
 
-                    Button {
-                        store.bakePhotorealistic3DGSBlock(highQuality: true)
-                    } label: {
-                        Label("HQ Ultra", systemImage: "wand.and.stars")
-                            .font(.system(size: 11, weight: .semibold))
-                            .lineLimit(1)
-                            .fixedSize()
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color.white.opacity(0.16), in: Capsule())
-                            .overlay(Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 1))
+                            Button {
+                                store.bakePhotorealistic3DGSBlock(highQuality: true)
+                            } label: {
+                                Label("HQ Ultra", systemImage: "wand.and.stars")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .lineLimit(1)
+                                    .fixedSize()
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Color.white.opacity(0.16), in: Capsule())
+                                    .overlay(Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+
+                            if store.splatGaussianCount > 0 {
+                                Spacer()
+                                Button {
+                                    store.exportTrainedSplatPLY()
+                                } label: {
+                                    Label(".ply", systemImage: "square.and.arrow.down")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .lineLimit(1)
+                                        .fixedSize()
+                                        .foregroundStyle(.white.opacity(0.9))
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 5)
+                                        .background(.white.opacity(0.12), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
                     }
-                    .buttonStyle(.plain)
+
+                    if store.isBakingSplat {
+                        ProgressView(value: store.splatBakeProgress)
+                            .tint(Color(red: 0.74, green: 0.56, blue: 1.0))
+                    }
+
+                    if let status = store.splatStatus {
+                        Text(status)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.86))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
 
                     if store.splatGaussianCount > 0 {
-                        Spacer()
-                        Button {
-                            store.exportTrainedSplatPLY()
-                        } label: {
-                            Label(".ply", systemImage: "square.and.arrow.down")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .lineLimit(1)
-                                .fixedSize()
-                                .foregroundStyle(.white.opacity(0.9))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(.white.opacity(0.12), in: Capsule())
+                        HStack(spacing: 6) {
+                            Toggle(isOn: $store.showGaussianSplat) {
+                                Text("Show Street 3D Gaussian Splats (G)")
+                                    .font(.system(size: 10.5))
+                            }
+                            .toggleStyle(.switch)
+                            .controlSize(.mini)
+
+                            if store.splatSampleStreetPose != nil {
+                                Spacer()
+                                Button {
+                                    store.flyToStreetLevel(preferBakedSplat: true)
+                                } label: {
+                                    Text("Jump to 3DGS")
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .lineLimit(1)
+                                        .fixedSize()
+                                        .foregroundStyle(.black)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3)
+                                        .background(Color(red: 0.74, green: 0.56, blue: 1.0), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
 
-            if store.isBakingSplat {
-                ProgressView(value: store.splatBakeProgress)
-                    .tint(Color(red: 0.74, green: 0.56, blue: 1.0))
-            }
-
-            if let status = store.splatStatus {
-                Text(status)
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.86))
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            if store.splatGaussianCount > 0 {
-                HStack(spacing: 6) {
-                    Toggle(isOn: $store.showGaussianSplat) {
-                        Text("Show Street 3D Gaussian Splats (G)")
-                            .font(.system(size: 10.5))
-                    }
-                    .toggleStyle(.switch)
-                    .controlSize(.mini)
-
-                    if store.splatSampleStreetPose != nil {
-                        Spacer()
-                        Button {
-                            store.flyToStreetLevel(preferBakedSplat: true)
-                        } label: {
-                            Text("Jump to 3DGS")
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .lineLimit(1)
-                                .fixedSize()
-                                .foregroundStyle(.black)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(Color(red: 0.74, green: 0.56, blue: 1.0), in: Capsule())
+                        Toggle(isOn: $store.splatStandaloneMode) {
+                            Text("Pure 3DGS + Look Around Sky (hide mesh)")
+                                .font(.system(size: 10.5))
                         }
-                        .buttonStyle(.plain)
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+
+                        Toggle(isOn: $store.splatSplitEnabled) {
+                            Text("Split Compare (3DGS | Raw Flyover)")
+                                .font(.system(size: 10.5))
+                        }
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+
+                        if store.splatSplitEnabled {
+                            HStack(spacing: 6) {
+                                Text("Split")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.white.opacity(0.7))
+                                Slider(value: Binding(
+                                    get: { Double(store.splatSplitPosition) },
+                                    set: { store.splatSplitPosition = Float($0) }
+                                ), in: 0.05...0.95)
+                            }
+                        }
                     }
                 }
-
-                Toggle(isOn: $store.splatStandaloneMode) {
-                    Text("Pure 3DGS + Look Around Sky (hide mesh)")
-                        .font(.system(size: 10.5))
-                }
-                .toggleStyle(.switch)
-                .controlSize(.mini)
-
-                Toggle(isOn: $store.splatSplitEnabled) {
-                    Text("Split Compare (3DGS | Raw Flyover)")
-                        .font(.system(size: 10.5))
-                }
-                .toggleStyle(.switch)
-                .controlSize(.mini)
-
-                if store.splatSplitEnabled {
-                    HStack(spacing: 6) {
-                        Text("Split")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.white.opacity(0.7))
-                        Slider(value: Binding(
-                            get: { Double(store.splatSplitPosition) },
-                            set: { store.splatSplitPosition = Float($0) }
-                        ), in: 0.05...0.95)
-                    }
-                }
+                .padding(.top, 5)
             }
+            .font(.system(size: 10.5, weight: .semibold))
+            .foregroundStyle(.white.opacity(0.85))
         }
         .padding(12)
-        .frame(width: 308)
+        .frame(width: 332)
         .background(.ultraThinMaterial.opacity(0.95), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)

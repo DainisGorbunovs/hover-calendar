@@ -296,9 +296,15 @@ final class GaussianSplatBaker {
                         pano: pano, pose: pose, width: w, height: h
                     ) else { continue }
 
-                    // Rasterize exact MCP4 metric depth map for this training pinhole camera (< 0.2 ms!)
+                    // Rasterize exact MCP4 metric depth AND clean car-free C3M G-buffer for this camera!
+                    // Using C3M + MCP4 jointly solves BOTH bugs that broke v2 3DGS:
+                    //   1) Masks moving red buses/cars/vans/barriers where MCP4 sticks >1.35 m in front of empty C3M
+                    //   2) Marks open sky ONLY where BOTH MCP4 and C3M miss (never destroying glass buildings >54 m!)
                     let mcp4Depth = renderer.renderMcp4DepthMap(
                         meshes: stopDepthMeshes, pose: pose, width: w, height: h
+                    )
+                    let c3mGb = renderer.renderGBuffer(
+                        pose: pose, width: w, height: h, modeOverride: .photogrammetry
                     )
 
                     let fovYRad = pose.fovYDeg * .pi / 180.0
@@ -309,44 +315,77 @@ final class GaussianSplatBaker {
 
                     var targetFloats = [SIMD4<Float>](repeating: .zero, count: w * h)
                     var targetDepths = [Float](repeating: 0.0, count: w * h)
-                    let carPitchSin = sin(Float(-33.0) * .pi / 180.0)
+                    let carPitchSin = sin(Float(-38.0) * .pi / 180.0)
                     // Run Apple Neural Engine person segmentation on horizontal street views to mask out
                     // moving pedestrians/crowds (e.g. Westminster Bridge) so they never bake into floaters!
                     let personMask = spec.pitch < 20.0 ? Self.segmentPeopleMask(rgba: rgba, width: w, height: h) : nil
 
                     rgba.withUnsafeBytes { raw in
                         let bytes = raw.bindMemory(to: UInt8.self)
-                        for py in 0..<h {
-                            let ry = (Float(py) + 0.5 - cy) / fy
-                            for px in 0..<w {
-                                let rx = (Float(px) + 0.5 - cx) / fx
-                                let dir = normalize(pose.forward + rx * pose.right - ry * pose.up)
-                                let pIdx = py * w + px
-                                let r = Float(bytes[pIdx * 4 + 0]) / 255.0
-                                let g = Float(bytes[pIdx * 4 + 1]) / 255.0
-                                let b = Float(bytes[pIdx * 4 + 2]) / 255.0
-                                let isPerson = (personMask != nil && personMask![pIdx] > 96)
-                                let zM = (mcp4Depth != nil && pIdx < mcp4Depth!.count) ? mcp4Depth![pIdx] : 0.0
-                                if dir.z < carPitchSin || isPerson {
-                                    targetFloats[pIdx] = SIMD4<Float>(r, g, b, 0.0)
-                                    targetDepths[pIdx] = 0.0
-                                } else if zM > 0.8 && zM < 54.0 {
-                                    // Real MCP4 street facade/road/tree surface -> supervise RGB + metric depth!
-                                    targetFloats[pIdx] = SIMD4<Float>(r, g, b, 1.0)
-                                    targetDepths[pIdx] = zM
-                                    if (pIdx % 37 == 0) && dir.z > -0.15 && dir.z < 0.28 {
-                                        streetBuildingStats.add(SIMD3<Float>(r, g, b))
+                        let processPixels: (UnsafePointer<Float>?) -> Void = { c3mXyz in
+                            for py in 0..<h {
+                                let ry = (Float(py) + 0.5 - cy) / fy
+                                for px in 0..<w {
+                                    let rx = (Float(px) + 0.5 - cx) / fx
+                                    let dir = normalize(pose.forward + rx * pose.right - ry * pose.up)
+                                    let pIdx = py * w + px
+                                    let r = Float(bytes[pIdx * 4 + 0]) / 255.0
+                                    let g = Float(bytes[pIdx * 4 + 1]) / 255.0
+                                    let b = Float(bytes[pIdx * 4 + 2]) / 255.0
+                                    let isPerson = (personMask != nil && personMask![pIdx] > 96)
+                                    let zM = (mcp4Depth != nil && pIdx < mcp4Depth!.count) ? mcp4Depth![pIdx] : 0.0
+
+                                    var c3mHit = false
+                                    var c3mZCam: Float = 0.0
+                                    if let xyz = c3mXyz, xyz[pIdx * 4 + 3] > 0.5 {
+                                        c3mHit = true
+                                        let wp = SIMD3<Float>(xyz[pIdx * 4], xyz[pIdx * 4 + 1], xyz[pIdx * 4 + 2])
+                                        c3mZCam = dot(wp - pose.eye, pose.forward)
                                     }
-                                } else {
-                                    // Open sky OR distant background beyond 54 m (already crisply modeled by Flyover C3M!)
-                                    // Drive alpha -> 0 so ZERO sky clouds or distant intersection picket-fence floaters form!
-                                    targetFloats[pIdx] = SIMD4<Float>(r, g, b, dir.z > 0.14 ? 1.0 : 0.0)
-                                    targetDepths[pIdx] = -1.0
-                                    if dir.z > 0.14 && (px % 4 == 0) && (py % 4 == 0) {
-                                        skyAccum.add(dir: dir, rgb: SIMD3<Float>(r, g, b))
+
+                                    if dir.z < carPitchSin || isPerson {
+                                        targetFloats[pIdx] = SIMD4<Float>(r, g, b, 0.0)
+                                        targetDepths[pIdx] = 0.0
+                                    } else if zM > 0.8 && zM < 54.0 {
+                                        // Check if MCP4 hit a transient bus/car/van/barrier sitting in front of empty C3M!
+                                        let cosFwd = max(dot(dir, pose.forward), 0.15)
+                                        let hitZ = pose.eye.z + dir.z * (zM / cosFwd)
+                                        let isGreen = (g > r + 0.025 && g > b + 0.035)
+                                        let isVehicleBlocker = !isGreen && c3mHit && c3mZCam > 1.0
+                                            && hitZ >= pose.eye.z - 1.70 && hitZ <= pose.eye.z + 2.95
+                                            && (zM < c3mZCam - 1.35)
+                                        if isVehicleBlocker {
+                                            targetFloats[pIdx] = SIMD4<Float>(r, g, b, 0.0)
+                                            targetDepths[pIdx] = 0.0
+                                        } else {
+                                            // Real static MCP4 street facade/road/tree surface -> supervise RGB + metric depth!
+                                            targetFloats[pIdx] = SIMD4<Float>(r, g, b, 1.0)
+                                            targetDepths[pIdx] = zM
+                                            if (pIdx % 37 == 0) && dir.z > -0.15 && dir.z < 0.28 {
+                                                streetBuildingStats.add(SIMD3<Float>(r, g, b))
+                                            }
+                                        }
+                                    } else if !c3mHit && zM <= 0.0 && dir.z > 0.05 {
+                                        // Confirmed open sky by BOTH MCP4 and C3M -> drive alpha -> 0 (zero sky floaters!)
+                                        targetFloats[pIdx] = SIMD4<Float>(r, g, b, 1.0)
+                                        targetDepths[pIdx] = -1.0
+                                        if dir.z > 0.14 && (px % 4 == 0) && (py % 4 == 0) {
+                                            skyAccum.add(dir: dir, rgb: SIMD3<Float>(r, g, b))
+                                        }
+                                    } else {
+                                        // Distant facade >54 m or glass window missing from MCP4 -> leave unsupervised!
+                                        targetFloats[pIdx] = SIMD4<Float>(r, g, b, 0.0)
+                                        targetDepths[pIdx] = 0.0
                                     }
                                 }
                             }
+                        }
+                        if let gb = c3mGb, gb.worldXyzBytes.count >= w * h * 16 {
+                            gb.worldXyzBytes.withUnsafeBytes { xRaw in
+                                processPixels(xRaw.baseAddress?.assumingMemoryBound(to: Float.self))
+                            }
+                        } else {
+                            processPixels(nil)
                         }
                     }
 

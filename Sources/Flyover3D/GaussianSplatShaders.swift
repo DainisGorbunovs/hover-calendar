@@ -1396,11 +1396,11 @@ kernel void gs_adam_step(
     // Mean
     means[gid] = adamVec3(means[gid], gMean[gid], mMean[gid], vMean[gid], p.lrMean, p.beta1, p.beta2, p.eps, bc1, bc2);
 
-    // Log-Scale with tight 5:1 anisotropy cap -> eliminates spiky splinter needles completely!
+    // Log-Scale with 25:1 surfel anisotropy cap -> allows flat crisp wall/road surfels without spiky needles!
     float4 ls = adamVec3(logScales[gid], gScale[gid], mScale[gid], vScale[gid], p.lrScale, p.beta1, p.beta2, p.eps, bc1, bc2);
-    float3 lsClamped = clamp(ls.xyz, -5.8f, p.maxLogScale);
+    float3 lsClamped = clamp(ls.xyz, -6.2f, p.maxLogScale);
     float lsMax = max(lsClamped.x, max(lsClamped.y, lsClamped.z));
-    float lsFloor = lsMax - 1.609438f; // ln(5) -> max anisotropy ratio 5:1
+    float lsFloor = lsMax - 3.218876f; // ln(25) -> flat surface surfels allowed
     logScales[gid] = float4(max(lsClamped, float3(lsFloor)), 0.0f);
 
     // Quaternion (renormalized)

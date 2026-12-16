@@ -1006,7 +1006,7 @@ final class GaussianSplatEngine {
                 beta1: 0.9,
                 beta2: 0.999,
                 eps: 1e-8,
-                maxLogScale: log(min(4.5, max(1.8, sceneExtent * 0.025)))
+                maxLogScale: log(min(0.85, max(0.45, sceneExtent * 0.008)))
             )
             let encAdam = cmd.makeComputeCommandEncoder()!
             encAdam.setComputePipelineState(pAdamStep)

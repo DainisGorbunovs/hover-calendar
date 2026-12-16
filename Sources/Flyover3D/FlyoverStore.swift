@@ -497,7 +497,7 @@ final class FlyoverStore: ObservableObject {
     }
 
     func flyToStreetLevel(preferBakedSplat: Bool = false) {
-        if (preferBakedSplat || (showGaussianSplat && splatGaussianCount > 0)),
+        if preferBakedSplat, showGaussianSplat, splatGaussianCount > 0,
            let sp = splatSampleStreetPose {
             enterFreeFlyMode(pose: sp)
             return
@@ -785,8 +785,8 @@ final class FlyoverStore: ObservableObject {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory())
         let dir = caches.appendingPathComponent("HoverCalendar/splats", isDirectory: true)
-        // v2 = street-corridor-only, SH0, MCP4 depth + sky-alpha supervised splats (never clobbers aerial Flyover!)
-        let key = String(format: "splat_v2_%.4f_%.4f.ply", anchorLat, anchorLon)
+        // v3 = dynamic vehicle/bus-masked + C3M+MCP4 joint open-sky + flat surfel street 3DGS
+        let key = String(format: "splat_v3_%.4f_%.4f.ply", anchorLat, anchorLon)
         return dir.appendingPathComponent(key)
     }
 
@@ -853,22 +853,22 @@ final class FlyoverStore: ObservableObject {
 
         var cfg = GSBakeConfig()
         if highQuality {
-            cfg.streetRadiusM = 85.0
+            cfg.streetRadiusM = 52.0
             cfg.stopSpacingM = 5.5
-            cfg.maxStops = 20
-            cfg.trainWidth = 896
-            cfg.trainHeight = 576
-            cfg.totalIters = 4000
-            cfg.maxGaussians = 500_000
-            cfg.preferredLod = 2
-        } else {
-            cfg.streetRadiusM = 75.0
-            cfg.stopSpacingM = 6.0
-            cfg.maxStops = 16
+            cfg.maxStops = 12
             cfg.trainWidth = 768
             cfg.trainHeight = 512
-            cfg.totalIters = 2800
-            cfg.maxGaussians = 380_000
+            cfg.totalIters = 5000
+            cfg.maxGaussians = 320_000
+            cfg.preferredLod = 2
+        } else {
+            cfg.streetRadiusM = 44.0
+            cfg.stopSpacingM = 5.5
+            cfg.maxStops = 9
+            cfg.trainWidth = 640
+            cfg.trainHeight = 448
+            cfg.totalIters = 3600
+            cfg.maxGaussians = 220_000
             cfg.preferredLod = 2
         }
 
